@@ -1,0 +1,121 @@
+name: datatrace
+services:
+  init:
+    image: alpine:3.22
+    network_mode: none
+    volumes:
+      - settings:/settings
+      - db-secret:/db-secret
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        umask 077
+        random_hex() { head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+        if [ ! -s /db-secret/password ]; then
+          test ! -e /settings/config.yaml
+          random_hex > /db-secret/tmp
+          mv /db-secret/tmp /db-secret/password
+        fi
+        if [ ! -s /settings/config.yaml ]; then
+          test ! -e /db-secret/initialized
+          cat > /settings/tmp <<EOF
+        database:
+          host: mysql
+          port: 3306
+          username: datatrace
+          password: "$$(cat /db-secret/password)"
+          database: datatrace
+          max_open_conns: 30
+          max_idle_conns: 5
+        server:
+          mode: release
+          port: 8090
+        security:
+          encryption_key: "$$(random_hex)"
+        logging:
+          file: logs/datatrace.log
+          level: info
+          console: true
+          max_size: 50
+          max_backups: 5
+          max_age: 14
+        EOF
+          chown 10001:10001 /settings/tmp
+          mv /settings/tmp /settings/config.yaml
+        fi
+        if [ ! -s /db-secret/root ]; then
+          random_hex > /db-secret/root
+        fi
+        chown 999:999 /db-secret/password /db-secret/root
+        chmod 0400 /db-secret/password /db-secret/root
+        touch /db-secret/initialized
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    environment:
+      MYSQL_DATABASE: datatrace
+      MYSQL_USER: datatrace
+      MYSQL_PASSWORD_FILE: /db-secret/password
+      MYSQL_ROOT_PASSWORD_FILE: /db-secret/root
+      MYSQL_ROOT_HOST: localhost
+    volumes:
+      - db-secret:/db-secret:ro
+      - metadata:/var/lib/mysql
+    networks: [private]
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$(cat /db-secret/password) mysql -h 127.0.0.1 -u datatrace datatrace -e 'SELECT 1' >/dev/null"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+  vlogs:
+    image: victoriametrics/victoria-logs:v1.55.0
+    command:
+      - -storageDataPath=/storage
+      - -retentionPeriod=14d
+      - -retention.maxDiskSpaceUsageBytes=10GiB
+      - -storage.minFreeDiskSpaceBytes=1GiB
+    networks: [private]
+    volumes:
+      - vlogs:/storage
+    restart: unless-stopped
+  app:
+    environment:
+      DATATRACE_VLOGS: http://vlogs:9428
+    stop_grace_period: 60s
+    build:
+      context: .
+      args:
+        GOPROXY: ${DATATRACE_GOPROXY:-https://proxy.golang.org,direct}
+      additional_contexts:
+        frontend: ../datatrace-ui
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks: [private, access]
+    ports:
+      - "127.0.0.1:${DATATRACE_PORT:-8090}:8090"
+    volumes:
+      - settings:/settings:ro
+      - logs:/app/logs
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8090/health"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+networks:
+  private:
+    internal: true
+  access: {}
+volumes:
+  metadata:
+  settings:
+  db-secret:
+  logs:
+  vlogs:

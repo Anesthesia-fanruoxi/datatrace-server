@@ -6,6 +6,7 @@ import (
 	"datatrace/config"
 	"datatrace/database"
 	"datatrace/routers"
+	"datatrace/services"
 	"fmt"
 	"log"
 	"os"
@@ -40,8 +41,13 @@ func main() {
 
 	// 2. 初始化 MySQL
 	db, err := database.InitDB(&cfg.Database)
+	for delay := time.Second; err != nil && services.TemporaryConnectionError(err); delay = min(delay*2, 30*time.Second) {
+		log.Printf("管理数据库暂未就绪，%s 后重试", delay)
+		time.Sleep(delay)
+		db, err = database.InitDB(&cfg.Database)
+	}
 	if err != nil {
-		log.Fatalf("❌ 初始化数据库失败: %v", err)
+		log.Fatalf("初始化数据库失败: %v", err)
 	}
 
 	// 3. 初始化 Redis（可选，失败不阻止启动）

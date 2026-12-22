@@ -13,11 +13,18 @@ type TaskExecution struct {
 	Ctx    context.Context
 	gate   *pauseGate
 	done   chan struct{}
+	cause  context.CancelCauseFunc
 }
+
+var (
+	ErrTaskStopped = fmt.Errorf("task stopped by user")
+	ErrAppShutdown = fmt.Errorf("application shutdown")
+)
 
 // TaskExecutionManager 运行实例管理
 type TaskExecutionManager struct {
 	mu      sync.RWMutex
+	closing bool
 	running map[string]*TaskExecution // taskID → execution
 }
 
@@ -54,12 +61,15 @@ func waitForResume(ctx context.Context) error {
 func (m *TaskExecutionManager) Register(id string) (context.Context, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closing {
+		return nil, ErrAppShutdown
+	}
 	if m.running[id] != nil {
 		return nil, fmt.Errorf("任务已运行")
 	}
 	g := &pauseGate{}
-	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), gateKey{}, g))
-	m.running[id] = &TaskExecution{TaskID: id, Ctx: ctx, Cancel: cancel, gate: g, done: make(chan struct{})}
+	ctx, cancel := context.WithCancelCause(context.WithValue(context.Background(), gateKey{}, g))
+	m.running[id] = &TaskExecution{TaskID: id, Ctx: ctx, Cancel: func() { cancel(ErrTaskStopped) }, cause: cancel, gate: g, done: make(chan struct{})}
 	return ctx, nil
 }
 func (m *TaskExecutionManager) setPause(id string, pause bool, save func() error) error {
@@ -95,7 +105,7 @@ func (m *TaskExecutionManager) Unregister(taskID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if x := m.running[taskID]; x != nil {
-		x.Cancel()
+		x.cause(context.Canceled)
 		close(x.done)
 		delete(m.running, taskID)
 	}
@@ -113,6 +123,28 @@ func (m *TaskExecutionManager) Cancel(taskID string) bool {
 	exec.Cancel()
 	<-exec.done
 	return true
+}
+
+func (m *TaskExecutionManager) stop(id string, persist func() error) error {
+	m.mu.RLock()
+	x := m.running[id]
+	m.mu.RUnlock()
+	if x == nil {
+		return fmt.Errorf("任务未运行")
+	}
+	x.gate.mu.Lock()
+	if x.Ctx.Err() != nil {
+		x.gate.mu.Unlock()
+		return fmt.Errorf("任务已结束")
+	}
+	if err := persist(); err != nil {
+		x.gate.mu.Unlock()
+		return err
+	}
+	x.Cancel()
+	x.gate.mu.Unlock()
+	<-x.done
+	return nil
 }
 
 // IsRunning 检查任务是否运行中
@@ -137,9 +169,10 @@ func (m *TaskExecutionManager) GetRunningTasks() []string {
 // ShutdownAll 停止所有运行中的任务
 func (m *TaskExecutionManager) ShutdownAll() {
 	m.mu.Lock()
+	m.closing = true
 	var done []chan struct{}
 	for _, x := range m.running {
-		x.Cancel()
+		x.cause(ErrAppShutdown)
 		done = append(done, x.done)
 	}
 	m.mu.Unlock()

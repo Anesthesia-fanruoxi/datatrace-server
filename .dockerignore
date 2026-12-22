@@ -1,0 +1,14 @@
+**
+!go.mod
+!go.sum
+!main.go
+!api/
+!app/
+!common/
+!config/
+!database/
+!models/
+!routers/
+!services/
+!utils/
+**/*_test.go

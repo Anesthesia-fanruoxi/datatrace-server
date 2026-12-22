@@ -72,15 +72,23 @@ func (s *HealthCheckService) loop(ctx context.Context, interval time.Duration) {
 
 func (s *HealthCheckService) checkAll(ctx context.Context) {
 	var datasources []models.DataSource
-	if err := s.db.Find(&datasources).Error; err != nil {
+	if err := s.db.WithContext(ctx).Find(&datasources).Error; err != nil {
 		return
 	}
 
 	var wg sync.WaitGroup
+	slots := make(chan struct{}, 16)
 	for _, ds := range datasources {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		}
 		wg.Add(1)
 		go func(d models.DataSource) {
 			defer wg.Done()
+			defer func() { <-slots }()
 			s.checkOne(ctx, d)
 		}(ds)
 	}
@@ -95,6 +103,8 @@ func (s *HealthCheckService) checkOne(ctx context.Context, ds models.DataSource)
 		DataSourceID: ds.ID,
 		Status:       "unknown",
 	}
+	now := time.Now()
+	status.LastCheckedAt = &now
 
 	dsn, err := s.dsSvc.GetConnectionDSN(&ds)
 	if err != nil {
@@ -126,8 +136,6 @@ func (s *HealthCheckService) checkOne(ctx context.Context, ds models.DataSource)
 
 	status.Status = "healthy"
 	status.LatencyMs = time.Since(start).Milliseconds()
-	now := time.Now()
-	status.LastCheckedAt = &now
 	s.setStatus(ds.ID, status)
 }
 

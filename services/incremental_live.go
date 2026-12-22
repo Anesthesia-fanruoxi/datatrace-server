@@ -79,6 +79,14 @@ type liveTask struct {
 }
 
 func (l *liveTask) launch(t *replicaTarget) {
+	l.run.mu.Lock()
+	if l.run.groups == nil {
+		l.run.groups = map[string]GroupStats{}
+	}
+	g := l.run.groups[t.checkpointID]
+	g.Task, g.Target, g.Key, g.Tables = t.task, t.id, t.checkpointID, len(t.mapper.routes)
+	l.run.groups[t.checkpointID] = g
+	l.run.mu.Unlock()
 	ctx, stop := context.WithCancel(l.ctx)
 	w := &liveWorker{t, stop, make(chan struct{})}
 	l.workers = append(l.workers, w)
@@ -362,6 +370,13 @@ func (l *liveTask) apply(task *models.SyncTask, req *UpdateTaskRequest, targets 
 		}
 	}
 	l.workers = keep
+	l.run.mu.Lock()
+	for _, w := range retire {
+		if !slices.ContainsFunc(launch, func(t *replicaTarget) bool { return t.checkpointID == w.sink.checkpointID }) {
+			delete(l.run.groups, w.sink.checkpointID)
+		}
+	}
+	l.run.mu.Unlock()
 	snapshot := *cfg
 	l.cfg, l.targets, l.version = &snapshot, targets, version
 	j.activate(version)

@@ -24,6 +24,7 @@ type replicaTarget struct {
 	run                       *syncRun
 }
 type syncRun struct {
+	groups   map[string]GroupStats
 	dirty    bool
 	position mysql.Position
 	target   string
@@ -41,6 +42,14 @@ func (s *replicaTarget) report(ctx context.Context, p mysql.Position, rows int64
 	run := s.run
 	run.mu.Lock()
 	defer run.mu.Unlock()
+	g := run.groups[s.checkpointID]
+	g.File, g.Position, g.Updated, g.Retry = p.Name, p.Pos, time.Now(), 0
+	if skipped != nil {
+		g.Skipped += rows
+	} else {
+		g.Applied += rows
+	}
+	run.groups[s.checkpointID] = g
 	st := &run.stats
 	st.EventsReceived += rows
 	st.LastEventTime = time.Now().Format(time.RFC3339)
@@ -97,6 +106,11 @@ func (s *replicaTarget) listen(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.run.mu.Lock()
+	gstats := s.run.groups[s.checkpointID]
+	gstats.File, gstats.Position = p.Name, p.Pos
+	s.run.groups[s.checkpointID] = gstats
+	s.run.mu.Unlock()
 	l := &BinlogListener{ctx: ctx, sink: s, last: time.Now()}
 	c.SetEventHandler(l)
 	defer l.rollback()
@@ -131,14 +145,19 @@ func (s *replicaTarget) consume(ctx context.Context) error {
 		if time.Since(start) > time.Minute {
 			attempt = 0
 		}
-		if attempt >= 4 {
+		if attempt >= 4 && !TemporaryConnectionError(err) {
 			return fmt.Errorf("目标 %s 增量同步失败，保留已提交位点: %w", s.id, err)
 		}
-		s.run.svc.log(s.task, "error", fmt.Sprintf("目标 %s 从已提交事务重试 (%d/4): %v", s.id, attempt+1, err))
+		s.run.mu.Lock()
+		group := s.run.groups[s.checkpointID]
+		group.Retry = attempt + 1
+		s.run.groups[s.checkpointID] = group
+		s.run.mu.Unlock()
+		s.run.svc.log(s.task, "error", fmt.Sprintf("目标 %s 从已提交事务重试 (第 %d 次): %v", s.id, attempt+1, err))
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Second << attempt):
+		case <-time.After(time.Second << min(attempt, 5)):
 		}
 	}
 }

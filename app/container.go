@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -40,6 +41,7 @@ type AppContainer struct {
 	TaskControlSvc  *services.TaskControlService
 	HealthCheckSvc  *services.HealthCheckService
 	TaskLogSvc      *services.TaskLogService
+	SystemLogs      *services.SystemLogs
 	TableStatusSvc  *services.TaskTableStatusService
 	OverviewSvc     *services.OverviewService
 
@@ -80,18 +82,13 @@ func NewAppContainer(cfg *config.Config, db *gorm.DB, redisClient *redis.Client)
 		return nil, fmt.Errorf("数据库迁移失败: %w", err)
 	}
 
-	// 运行实例只存在于当前服务进程。异常退出后保留事务断点，等待用户重新启动。
-	if err := app.DB.Model(&models.SyncTask{}).Where("is_running = ? OR status IN ?", true, []string{"running", "paused"}).Updates(map[string]any{"status": "stopped", "is_running": false, "current_step": ""}).Error; err != nil {
-		cancel()
-		return nil, fmt.Errorf("恢复任务状态失败: %w", err)
-	}
 	// 6. 初始化 Services
 	app.initServices()
 
 	// 7. 注册 EventBus → SSEHub 桥接
 	app.registerBridges()
 
-	_ = ctx // 预留给后续后台任务使用
+	app.SystemLogs = services.NewSystemLogs(ctx, os.Getenv("DATATRACE_VLOGS"))
 
 	return app, nil
 }
@@ -175,6 +172,7 @@ func (app *AppContainer) registerBridges() {
 
 				// 写入任务日志文件
 				app.TaskLogSvc.AppendLog(taskID, category, message)
+				app.SystemLogs.TaskEvent(taskID, category, message)
 
 				// 推送到 SSE
 				topic := fmt.Sprintf("task:%s:logs", taskID)
@@ -271,6 +269,13 @@ func (app *AppContainer) Start() error {
 	// 启动健康检查（30 秒间隔）
 	if app.HealthCheckSvc != nil {
 		app.HealthCheckSvc.Start(30 * time.Second)
+	}
+	// Restore only tasks that were durably marked running. The recovery loop is
+	// asynchronous so a slow source or target does not delay HTTP startup.
+	if app.TaskControlSvc != nil {
+		if err := app.TaskControlSvc.RecoverRunningTasks(); err != nil {
+			return fmt.Errorf("恢复任务失败: %w", err)
+		}
 	}
 	log.Println("✅ AppContainer 初始化完成")
 	return nil

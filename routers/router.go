@@ -5,6 +5,7 @@ import (
 	"datatrace/app"
 	"datatrace/common"
 	"net/http"
+	"os"
 
 	"github.com/gin-gonic/gin"
 )
@@ -29,6 +30,7 @@ func SetupRouter(application *app.AppContainer) *gin.Engine {
 
 	// API 路由组
 	v1 := r.Group("/api/v1")
+	registerSystem(v1, application)
 
 	// 概览页聚合接口（一次返回全部数据）
 	overviewAPI := api.NewOverviewAPI(application.OverviewSvc)
@@ -96,5 +98,12 @@ func SetupRouter(application *app.AppContainer) *gin.Engine {
 		}
 	}
 
+	// Only the distribution image contains a built Vue application.
+	if _, err := os.Stat("web/index.html"); err == nil {
+		r.Static("/assets", "web/assets")
+		for _, route := range []string{"/", "/overview", "/datasources", "/credentials", "/taskconfig", "/taskmonitor", "/system/middleware"} {
+			r.StaticFile(route, "web/index.html")
+		}
+	}
 	return r
 }

@@ -2,12 +2,19 @@ package services
 
 import (
 	"context"
+	"database/sql"
 	"datatrace/models"
 	"encoding/json"
 	"fmt"
 	"log"
+	"time"
 
+	"database/sql/driver"
+	"errors"
+	mysqlDriver "github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
+	"io"
+	"net"
 )
 
 // TaskControlService 任务启停控制
@@ -57,6 +64,9 @@ func NewTaskControlService(
 
 // Start 启动任务
 func (s *TaskControlService) Start(taskID string) error {
+	return s.start(taskID, false)
+}
+func (s *TaskControlService) start(taskID string, recovery bool) error {
 	if s.execMgr.IsRunning(taskID) {
 		return fmt.Errorf("任务已在运行中")
 	}
@@ -66,6 +76,10 @@ func (s *TaskControlService) Start(taskID string) error {
 		return fmt.Errorf("任务不存在: %w", err)
 	}
 
+	paused := recovery && task.Status == "paused"
+	if recovery && (!task.IsRunning || (!paused && task.Status != "running")) {
+		return nil
+	}
 	// 获取源 DSN
 	sourceDSN, err := s.buildDSN(task.SourceID)
 	if err != nil {
@@ -97,11 +111,31 @@ func (s *TaskControlService) Start(taskID string) error {
 		targets = append(targets, info)
 	}
 
+	if recovery {
+		if config.SyncConfig.TableExistsStrategy == "append" {
+			return fmt.Errorf("追加模式中断后需人工核对已写入数据，已禁止自动重跑")
+		}
+		if task.SyncMode != "full" && (task.CurrentStep == "incremental" || task.CurrentStep == "recovering_incremental" || task.FullSyncCompleted || task.CheckpointPlan != "" || task.CheckpointGroups != "") && (!task.FullSyncCompleted || task.CheckpointPlan == "") {
+			return fmt.Errorf("增量断点元数据不完整，已禁止自动重建目标")
+		}
+	}
 	ctx, err := s.execMgr.Register(taskID)
 	if err != nil {
 		return err
 	}
-	if err := s.state(taskID, "running", "initialize", true); err != nil {
+	gate := ctx.Value(gateKey{}).(*pauseGate)
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	step := "initialize"
+	if recovery {
+		step = "recovering"
+		if task.SyncMode != "full" && task.FullSyncCompleted {
+			step = "recovering_incremental"
+		}
+	}
+	if paused {
+		gate.paused = make(chan struct{})
+	} else if err := s.state(taskID, "running", step, true); err != nil {
 		s.execMgr.Unregister(taskID)
 		return err
 	}
@@ -126,7 +160,13 @@ func (s *TaskControlService) Start(taskID string) error {
 			defer s.execMgr.Unregister(taskID)
 			status, step := "completed", "completed"
 			if ctx.Err() != nil {
-				status, step = "idle", ""
+				// A process shutdown must leave the durable running intent intact so
+				// the next process can resume from the persisted checkpoint. A user
+				// stop has already been persisted as stopped and must stay stopped.
+				if context.Cause(ctx) == ErrAppShutdown {
+					return
+				}
+				status, step = "stopped", ""
 			} else if runErr != nil {
 				status, step = "failed", ""
 				s.syncStarter.publishLog(taskID, "error", runErr.Error())
@@ -136,6 +176,29 @@ func (s *TaskControlService) Start(taskID string) error {
 			}
 			s.syncStarter.progressMgr.setStatus(taskID, status)
 		}()
+		if runErr = waitForResume(ctx); runErr != nil {
+			return
+		}
+		if recovery {
+			s.syncStarter.publishLog(taskID, "info", "服务启动后正在恢复任务")
+			if runErr = waitForMySQLDependencies(ctx, sourceDSN, targets); runErr != nil {
+				return
+			}
+			if task.SyncMode == "full" || !task.FullSyncCompleted {
+				gate.mu.Lock()
+				if ctx.Err() == nil && gate.paused == nil {
+					runErr = s.state(taskID, "running", "initialize", true)
+				}
+				gate.mu.Unlock()
+				if runErr != nil {
+					return
+				}
+				s.syncStarter.publishLog(taskID, "warn", "全量快照已中断，按原策略重新建立基线")
+			}
+			if runErr = waitForResume(ctx); runErr != nil {
+				return
+			}
+		}
 		switch task.SyncMode {
 		case "full":
 			if runErr = s.db.WithContext(ctx).Model(task).Updates(map[string]any{"checkpoint_plan": "", "full_sync_completed": false}).Error; runErr == nil {
@@ -149,6 +212,57 @@ func (s *TaskControlService) Start(taskID string) error {
 	}()
 	return nil
 }
+
+func TemporaryConnectionError(err error) bool {
+	var n net.Error
+	var m *mysqlDriver.MySQLError
+	if errors.As(err, &m) {
+		switch m.Number {
+		case 1040, 1053, 1203, 2002, 2003, 2013, 3032:
+			return true
+		}
+		return false
+	}
+	return errors.As(err, &n) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, driver.ErrBadConn) || errors.Is(err, mysqlDriver.ErrInvalidConn)
+}
+
+func waitForMySQLDependencies(ctx context.Context, sourceDSN string, targets []TargetInfo) error {
+	dsns := []string{sourceDSN}
+	for _, target := range targets {
+		dsns = append(dsns, target.DSN)
+	}
+	backoff := time.Second
+	for {
+		allReady := true
+		for _, dsn := range dsns {
+			pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			db, err := sql.Open("mysql", dsn)
+			if err == nil {
+				err = db.PingContext(pingCtx)
+			}
+			cancel()
+			if db != nil {
+				_ = db.Close()
+			}
+			if err != nil {
+				if !TemporaryConnectionError(err) {
+					return fmt.Errorf("恢复连接失败: %w", err)
+				}
+				allReady = false
+				break
+			}
+		}
+		if allReady {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+		backoff = min(30*time.Second, backoff*2)
+	}
+}
 func (s *TaskControlService) state(id, status, step string, active bool) error {
 	fields := map[string]any{"is_running": active, "status": status, "current_step": step}
 	if err := s.db.Model(&models.SyncTask{}).Where("id = ?", id).Updates(fields).Error; err != nil {
@@ -159,8 +273,28 @@ func (s *TaskControlService) state(id, status, step string, active bool) error {
 	return nil
 }
 func (s *TaskControlService) Stop(id string) error {
-	if !s.execMgr.Cancel(id) {
-		return fmt.Errorf("任务未运行")
+	return s.execMgr.stop(id, func() error { return s.state(id, "stopped", "", false) })
+}
+
+// 在开放 HTTP 之前登记任务，依赖探测和同步在各自的工作协程中进行。
+func (s *TaskControlService) RecoverRunningTasks() error {
+	var ids []string
+	if err := s.db.Model(&models.SyncTask{}).Where("is_running = ? AND status IN ?", true, []string{"running", "paused"}).Pluck("id", &ids).Error; err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if s.execMgr.IsRunning(id) {
+			continue
+		}
+		if err := s.start(id, true); err != nil {
+			if TemporaryConnectionError(err) || errors.Is(err, ErrAppShutdown) {
+				return err
+			}
+			s.syncStarter.publishLog(id, "error", "自动恢复失败："+err.Error())
+			if err := s.state(id, "failed", "", false); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

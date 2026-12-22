@@ -61,6 +61,41 @@ func TestTaskIsolation(t *testing.T) {
 	}
 }
 
+func TestTaskExecutionShutdownCause(t *testing.T) {
+	m := NewTaskExecutionManager()
+	ctx, err := m.Register("shutdown")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		<-ctx.Done()
+		m.Unregister("shutdown")
+	}()
+	m.ShutdownAll()
+	if context.Cause(ctx) != ErrAppShutdown {
+		t.Fatalf("expected shutdown cause, got %v", context.Cause(ctx))
+	}
+
+	if _, err := m.Register("late"); err != ErrAppShutdown {
+		t.Fatal("registered during shutdown")
+	}
+	m = NewTaskExecutionManager()
+	ctx, err = m.Register("manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		<-ctx.Done()
+		m.Unregister("manual")
+	}()
+	if !m.Cancel("manual") {
+		t.Fatal("manual cancel did not find task")
+	}
+	if context.Cause(ctx) != ErrTaskStopped {
+		t.Fatalf("expected manual stop cause, got %v", context.Cause(ctx))
+	}
+}
+
 // Use only three disposable MySQL servers. Each test owns unique databases.
 func TestMySQLSync(t *testing.T) {
 	ports := strings.Split(os.Getenv("DATATRACE_TEST_PORTS"), ",")
@@ -332,10 +367,29 @@ func TestMySQLSync(t *testing.T) {
 	must(ctl.Pause("pause"))
 	time.Sleep(100 * time.Millisecond)
 	expect(0, "SELECT status FROM "+meta+".sync_tasks WHERE id='pause'", "paused")
+	mgr.ShutdownAll()
+	expect(0, "SELECT status FROM "+meta+".sync_tasks WHERE id='one'", "running")
+	exec(dbs[1], "INSERT INTO "+targets[0].ID+".one VALUES(99,99,NULL)")
+	exec(dbs[0], "UPDATE "+table+" SET v=9 WHERE id=1")
+	mgr = NewTaskExecutionManager()
+	defer mgr.ShutdownAll()
+	ctl = NewTaskControlService(orm, NewTaskService(orm), NewCredentialService(orm, crypto), nil, mgr, full, svc, bus, nil, nil)
+	must(ctl.RecoverRunningTasks())
+	expect(0, "SELECT status FROM "+meta+".sync_tasks WHERE id='pause'", "paused")
 	must(ctl.Resume("pause"))
 	waitFor("SELECT status FROM "+meta+".sync_tasks WHERE id='pause'", "completed", 0)
-	expect(1, "SELECT v FROM "+targets[0].ID+".paused_copy", "1")
+	// 重启后继续全量会重建快照，读取停机期间修改的新值。
+	expect(1, "SELECT v FROM "+targets[0].ID+".paused_copy", "9")
+	waitFor("SELECT v FROM "+targets[0].ID+".one WHERE id=1", "9", 1)
+	expect(1, "SELECT v FROM "+targets[0].ID+".one WHERE id=99", "99")
+	exec(dbs[1], "DELETE FROM "+targets[0].ID+".one WHERE id=99")
+	exec(dbs[0], "UPDATE "+table+" SET v=1 WHERE id=1")
+	waitFor("SELECT v FROM "+targets[0].ID+".one WHERE id=1", "1", 1)
 	must(ctl.Stop("one"))
+	must(ctl.RecoverRunningTasks())
+	if mgr.IsRunning("one") || mgr.IsRunning("pause") {
+		t.Fatal("restarted inactive task")
+	}
 	exec(dbs[1], "INSERT INTO "+targets[0].ID+".two VALUES(3,333,NULL)")
 	exec(dbs[0], "INSERT INTO "+table+" VALUES(2,2,NULL),(3,3,NULL)")
 	exec(dbs[0], "INSERT INTO "+table+" VALUES(4,4,NULL)")
