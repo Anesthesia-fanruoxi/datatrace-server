@@ -80,6 +80,11 @@ func NewAppContainer(cfg *config.Config, db *gorm.DB, redisClient *redis.Client)
 		return nil, fmt.Errorf("数据库迁移失败: %w", err)
 	}
 
+	// 运行实例只存在于当前服务进程。异常退出后保留事务断点，等待用户重新启动。
+	if err := app.DB.Model(&models.SyncTask{}).Where("is_running = ? OR status IN ?", true, []string{"running", "paused"}).Updates(map[string]any{"status": "stopped", "is_running": false, "current_step": ""}).Error; err != nil {
+		cancel()
+		return nil, fmt.Errorf("恢复任务状态失败: %w", err)
+	}
 	// 6. 初始化 Services
 	app.initServices()
 

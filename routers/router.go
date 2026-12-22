@@ -82,6 +82,8 @@ func SetupRouter(application *app.AppContainer) *gin.Engine {
 		// 任务控制
 		if application.TaskControlSvc != nil {
 			controlAPI := api.NewTaskControlAPI(application.TaskControlSvc, application.TaskLogSvc, application.TableStatusSvc)
+			tasks.GET("/live-status", controlAPI.LiveStatuses)
+			tasks.POST("/:id/online", controlAPI.OnlineChange)
 			tasks.POST("/:id/start", controlAPI.Start)
 			tasks.POST("/:id/stop", controlAPI.Stop)
 			tasks.POST("/:id/pause", controlAPI.Pause)

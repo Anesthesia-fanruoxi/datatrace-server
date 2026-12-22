@@ -2,8 +2,10 @@ package services
 
 import (
 	"context"
-	"datatrace/common"
+
+	"errors"
 	"fmt"
+	driver "github.com/go-sql-driver/mysql"
 	"log"
 	"sync"
 	"time"
@@ -11,6 +13,8 @@ import (
 
 // SyncEngine 全量同步引擎
 type SyncEngine struct {
+	// Only private staging tables may commit individual batches.
+	staging     *liveJob
 	progressMgr *TaskProgressManager
 	eventBus    *EventBus
 }
@@ -32,145 +36,6 @@ type SyncTableResult struct {
 	Error      error
 }
 
-// SyncTable 同步单张表
-func (e *SyncEngine) SyncTable(ctx context.Context, reader *MySQLReader, writer *MySQLWriter,
-	sourceDB, sourceTable, targetDB, targetTable string,
-	fields []string, batchSize int, taskID string, tableTimeoutMin int) *SyncTableResult {
-
-	// 单表超时
-	if tableTimeoutMin > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(tableTimeoutMin)*time.Minute)
-		defer cancel()
-	}
-
-	tableKey := TableKey(sourceDB, sourceTable)
-	result := &SyncTableResult{Database: sourceDB, Table: sourceTable}
-
-	// 获取列信息
-	columns, err := reader.GetColumns(ctx, sourceDB, sourceTable)
-	if err != nil {
-		result.Error = fmt.Errorf("获取列信息失败: %w", err)
-		return result
-	}
-
-	// 确定要同步的字段
-	syncColumns := filterColumns(columns, fields)
-	colNames := make([]string, len(syncColumns))
-	for i, c := range syncColumns {
-		colNames[i] = c.Name
-	}
-
-	// 获取总行数
-	totalRows, err := reader.GetRowCount(ctx, sourceDB, sourceTable)
-	if err != nil {
-		result.Error = fmt.Errorf("获取行数失败: %w", err)
-		return result
-	}
-	result.TotalRows = totalRows
-
-	// 标记表开始
-	e.progressMgr.StartTable(taskID, tableKey, totalRows)
-
-	// 动态计算批次大小
-	batchSize = reader.EstimateBatchSize(ctx, sourceDB, sourceTable, batchSize)
-	common.LogDebug("【SyncTable】动态批次: %s.%s -> %d 行/批", sourceDB, sourceTable, batchSize)
-
-	// 仅同步结构
-	if batchSize == 0 {
-		result.SyncedRows = 0
-		e.progressMgr.CompleteTable(taskID, tableKey)
-		return result
-	}
-
-	// 分批读取 + 写入
-	var syncedRows int64
-	offset := 0
-	for {
-		select {
-		case <-ctx.Done():
-			result.SyncedRows = syncedRows
-			result.Error = ctx.Err()
-			return result
-		default:
-		}
-
-		rows, err := reader.ReadBatch(ctx, sourceDB, sourceTable, colNames, offset, batchSize)
-		if err != nil {
-			result.Error = fmt.Errorf("读取数据失败 (offset=%d): %w", offset, err)
-			result.SyncedRows = syncedRows
-			e.progressMgr.FailTable(taskID, tableKey, err.Error())
-			return result
-		}
-
-		if len(rows) == 0 {
-			break
-		}
-
-		if err := writer.BatchInsert(ctx, targetDB, targetTable, colNames, rows); err != nil {
-			result.Error = fmt.Errorf("写入数据失败 (offset=%d): %w", offset, err)
-			result.SyncedRows = syncedRows
-			e.progressMgr.FailTable(taskID, tableKey, err.Error())
-			return result
-		}
-
-		syncedRows += int64(len(rows))
-		offset += batchSize
-		e.progressMgr.UpdateTableProgress(taskID, tableKey, syncedRows)
-	}
-
-	result.SyncedRows = syncedRows
-	e.progressMgr.CompleteTable(taskID, tableKey)
-	return result
-}
-
-// SyncTablesParallel 并发同步多张表
-func (e *SyncEngine) SyncTablesParallel(ctx context.Context, reader *MySQLReader, writer *MySQLWriter,
-	tables []TableSyncTask, workers int, taskID string, tableTimeoutMin int) []SyncTableResult {
-
-	if workers <= 0 {
-		workers = 1
-	}
-
-	results := make([]SyncTableResult, len(tables))
-	sem := make(chan struct{}, workers)
-	var wg sync.WaitGroup
-
-	for i, t := range tables {
-		select {
-		case <-ctx.Done():
-			results[i] = SyncTableResult{
-				Database: t.SourceDB, Table: t.SourceTable,
-				Error: ctx.Err(),
-			}
-			continue
-		default:
-		}
-
-		wg.Add(1)
-		sem <- struct{}{}
-
-		go func(idx int, task TableSyncTask) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			defer func() {
-				if r := recover(); r != nil {
-					log.Printf("[SyncEngine] panic syncing %s.%s: %v", task.SourceDB, task.SourceTable, r)
-				}
-			}()
-
-			result := e.SyncTable(ctx, reader, writer,
-				task.SourceDB, task.SourceTable,
-				task.TargetDB, task.TargetTable,
-				task.Fields, task.BatchSize, taskID, tableTimeoutMin)
-			results[idx] = *result
-		}(i, t)
-	}
-
-	wg.Wait()
-	return results
-}
-
 // TableSyncTask 单表同步任务参数
 type TableSyncTask struct {
 	SourceDB    string
@@ -186,124 +51,222 @@ func (e *SyncEngine) SyncTableForTarget(ctx context.Context, reader *MySQLReader
 	sourceDB, sourceTable, targetDB, targetTable string,
 	fields []string, batchSize int, taskID, targetID string, tableTimeoutMin int,
 	publishFn func(string, string, string),
-	onTableComplete func(taskID, targetTable, sourceTable, status string)) *SyncTableResult {
-
-	common.LogDebug("【SyncTableForTarget】开始同步: %s.%s -> %s.%s, batchSize=%d", sourceDB, sourceTable, targetDB, targetTable, batchSize)
-
-	// 单表超时
+	onTableComplete func(taskID, targetTable, sourceTable, status string)) (result *SyncTableResult) {
 	if tableTimeoutMin > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(tableTimeoutMin)*time.Minute)
 		defer cancel()
 	}
-
-	tableKey := TableKey(sourceDB, sourceTable)
-	result := &SyncTableResult{Database: sourceDB, Table: sourceTable}
-
-	// 前置校验：目标表必须存在，否则空源表情况下会因 ReadBatch 返回 0 行而直接“完成”，造成假成功
-	if exists, chkErr := writer.TableExists(ctx, targetDB, targetTable); chkErr != nil {
-		common.LogError("【SyncTableForTarget】❌ 检查目标表存在性失败: %v", chkErr)
-		result.Error = fmt.Errorf("检查目标表存在性失败: %w", chkErr)
-		e.progressMgr.FailTargetTable(taskID, targetID, tableKey, chkErr.Error())
-		e.notifyTableFinished(taskID, targetTable, sourceTable, "failed", result.Error, publishFn, onTableComplete)
-		return result
-	} else if !exists {
-		msg := fmt.Sprintf("目标表 %s.%s 不存在", targetDB, targetTable)
-		common.LogError("【SyncTableForTarget】❌ %s", msg)
-		result.Error = fmt.Errorf("%s", msg)
-		e.progressMgr.FailTargetTable(taskID, targetID, tableKey, msg)
-		e.notifyTableFinished(taskID, targetTable, sourceTable, "failed", result.Error, publishFn, onTableComplete)
-		return result
-	}
-
-	columns, err := reader.GetColumns(ctx, sourceDB, sourceTable)
-	if err != nil {
-		common.LogError("【SyncTableForTarget】❌ 获取列信息失败: %v", err)
-		result.Error = fmt.Errorf("获取列信息失败: %w", err)
-		e.progressMgr.FailTargetTable(taskID, targetID, tableKey, err.Error())
-		e.notifyTableFinished(taskID, targetTable, sourceTable, "failed", result.Error, publishFn, onTableComplete)
-		return result
-	}
-	common.LogDebug("【SyncTableForTarget】获取到 %d 列: %v", len(columns), columns)
-
-	syncColumns := filterColumns(columns, fields)
-	colNames := make([]string, len(syncColumns))
-	for i, c := range syncColumns {
-		colNames[i] = c.Name
-	}
-	common.LogDebug("【SyncTableForTarget】过滤后列数: %d, 字段过滤参数: %v", len(syncColumns), fields)
-
-	totalRows, err := reader.GetRowCount(ctx, sourceDB, sourceTable)
-	if err != nil {
-		common.LogError("【SyncTableForTarget】❌ 获取行数失败: %v", err)
-		result.Error = fmt.Errorf("获取行数失败: %w", err)
-		e.progressMgr.FailTargetTable(taskID, targetID, tableKey, err.Error())
-		e.notifyTableFinished(taskID, targetTable, sourceTable, "failed", result.Error, publishFn, onTableComplete)
-		return result
-	}
-	result.TotalRows = totalRows
-	common.LogDebug("【SyncTableForTarget】源表总行数: %d", totalRows)
-
-	e.progressMgr.StartTargetTable(taskID, targetID, tableKey, totalRows)
-
-	// 动态计算批次大小
-	batchSize = reader.EstimateBatchSize(ctx, sourceDB, sourceTable, batchSize)
-	common.LogDebug("【SyncTableForTarget】动态批次: %s.%s -> %d 行/批", sourceDB, sourceTable, batchSize)
-
-	if batchSize == 0 {
-		result.SyncedRows = 0
-		e.progressMgr.CompleteTargetTable(taskID, targetID, tableKey)
-		e.notifyTableFinished(taskID, targetTable, sourceTable, "completed", nil, publishFn, onTableComplete)
-		return result
-	}
-
-	var syncedRows int64
-	offset := 0
-	for {
-		select {
-		case <-ctx.Done():
-			result.SyncedRows = syncedRows
-			result.Error = ctx.Err()
-			return result
-		default:
+	key := TableKey(sourceDB, sourceTable)
+	result = &SyncTableResult{Database: sourceDB, Table: sourceTable}
+	defer func() {
+		if r := recover(); r != nil {
+			result.Error = fmt.Errorf("同步异常: %v", r)
 		}
-
-		rows, err := reader.ReadBatch(ctx, sourceDB, sourceTable, colNames, offset, batchSize)
+		status := "completed"
+		if result.Error != nil {
+			status = "failed"
+			e.progressMgr.FailTargetTable(taskID, targetID, key, result.Error.Error())
+		} else {
+			e.progressMgr.CompleteTargetTable(taskID, targetID, key)
+		}
+		e.notifyTableFinished(taskID, targetTable, sourceTable, status, result.Error, publishFn, onTableComplete)
+	}()
+	result.Error = func() error {
+		if err := waitForResume(ctx); err != nil {
+			return err
+		}
+		columns, err := reader.GetColumns(ctx, sourceDB, sourceTable)
 		if err != nil {
-			common.LogError("【SyncTableForTarget】❌ 读取数据失败 (offset=%d): %v", offset, err)
-			result.Error = fmt.Errorf("读取数据失败 (offset=%d): %w", offset, err)
-			result.SyncedRows = syncedRows
-			e.progressMgr.FailTargetTable(taskID, targetID, tableKey, err.Error())
-			e.notifyTableFinished(taskID, targetTable, sourceTable, "failed", result.Error, publishFn, onTableComplete)
-			return result
+			return err
 		}
-
-		if len(rows) == 0 {
-			common.LogDebug("【SyncTableForTarget】读取完毕，无更多数据")
-			break
+		var names []string
+		for _, c := range filterColumns(columns, fields) {
+			names = append(names, c.Name)
 		}
-		common.LogDebug("【SyncTableForTarget】读取到 %d 行 (offset=%d)", len(rows), offset)
-
-		if err := writer.BatchInsert(ctx, targetDB, targetTable, colNames, rows); err != nil {
-			common.LogError("【SyncTableForTarget】❌ 写入数据失败 (offset=%d): %v", offset, err)
-			result.Error = fmt.Errorf("写入数据失败 (offset=%d): %w", offset, err)
-			result.SyncedRows = syncedRows
-			e.progressMgr.FailTargetTable(taskID, targetID, tableKey, err.Error())
-			e.notifyTableFinished(taskID, targetTable, sourceTable, "failed", result.Error, publishFn, onTableComplete)
-			return result
+		if len(names) == 0 || (len(fields) > 0 && len(names) != len(fields)) {
+			return fmt.Errorf("同步字段为空、重复或不存在")
 		}
-		common.LogDebug("【SyncTableForTarget】已写入 %d 行（累计 %d/%d）", len(rows), syncedRows+int64(len(rows)), totalRows)
-
-		syncedRows += int64(len(rows))
-		offset += batchSize
-		e.progressMgr.UpdateTargetTableProgress(taskID, targetID, tableKey, syncedRows)
-	}
-
-	common.LogDebug("【SyncTableForTarget】✅ 表 %s.%s 同步完成，共同步 %d 行", sourceDB, sourceTable, syncedRows)
-	result.SyncedRows = syncedRows
-	e.progressMgr.CompleteTargetTable(taskID, targetID, tableKey)
-	e.notifyTableFinished(taskID, targetTable, sourceTable, "completed", nil, publishFn, onTableComplete)
+		pk, err := reader.GetPrimaryKeys(ctx, sourceDB, sourceTable)
+		if err != nil {
+			return err
+		}
+		total, err := reader.GetRowCount(ctx, sourceDB, sourceTable)
+		if err != nil {
+			return err
+		}
+		result.TotalRows = total
+		if e.staging != nil {
+			e.staging.progress(0, total)
+		}
+		e.progressMgr.StartTargetTable(taskID, targetID, key, total)
+		size := reader.EstimateBatchSize(ctx, sourceDB, sourceTable, batchSize)
+		tx, err := writer.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { tx.Rollback() }()
+		local := *writer
+		local.tx = tx
+		count := func() (int64, error) {
+			var n int64
+			err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+qualified(targetDB, targetTable)).Scan(&n)
+			return n, err
+		}
+		var base, skipped int64
+		var initial tableDigest
+		if writer.appendMode {
+			initial, err = digest(ctx, tx, targetDB, targetTable, names)
+			if err != nil {
+				return err
+			}
+			base, err = count()
+			if err != nil {
+				return err
+			}
+		}
+		var insert func([][]any) error
+		insert = func(rows [][]any) error {
+			if err := waitForResume(ctx); err != nil {
+				return err
+			}
+			if err := local.BatchInsert(ctx, targetDB, targetTable, names, rows); err != nil {
+				var me *driver.MySQLError
+				if !writer.skip || !errors.As(err, &me) || !rowError(me.Number) {
+					return err
+				}
+				if len(rows) == 1 {
+					skipped++
+					if skipped == 1 && publishFn != nil {
+						publishFn(taskID, "sync_data", fmt.Sprintf("%s 跳过问题记录，错误码 %d", key, me.Number))
+					}
+					return nil
+				}
+				mid := len(rows) / 2
+				if err := insert(rows[:mid]); err != nil {
+					return err
+				}
+				return insert(rows[mid:])
+			}
+			result.SyncedRows += int64(len(rows))
+			return nil
+		}
+		write := func(rows [][]any) error {
+			for len(rows) > 0 {
+				n := min(len(rows), 10000, 65535/len(names))
+				if err := insert(rows[:n]); err != nil {
+					return err
+				}
+				if e.staging != nil {
+					if err := tx.Commit(); err != nil {
+						return err
+					}
+					e.staging.progress(result.SyncedRows, total)
+					next, err := writer.db.BeginTx(ctx, nil)
+					if err != nil {
+						return err
+					}
+					tx = next
+					local.tx = tx
+				}
+				rows = rows[n:]
+			}
+			e.progressMgr.UpdateTargetTableProgress(taskID, targetID, key, result.SyncedRows)
+			return nil
+		}
+		if len(pk) == 0 {
+			if err := reader.stream(ctx, sourceDB, sourceTable, names, size, write); err != nil {
+				return err
+			}
+		} else {
+			// One batch of read-ahead, cancelled and joined before returning the source connection.
+			sub, cancel := context.WithCancel(ctx)
+			type batch struct {
+				rows [][]any
+				err  error
+			}
+			ch := make(chan batch)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				defer close(ch)
+				defer func() {
+					if r := recover(); r != nil {
+						select {
+						case ch <- batch{err: fmt.Errorf("读取异常: %v", r)}:
+						case <-sub.Done():
+						}
+					}
+				}()
+				var cur []any
+				for {
+					rows, next, err := reader.ReadBatchByKeyset(sub, sourceDB, sourceTable, names, pk, cur, size)
+					select {
+					case <-sub.Done():
+						return
+					case ch <- batch{rows, err}:
+					}
+					if err != nil || len(rows) < size {
+						return
+					}
+					cur = next
+				}
+			}()
+			defer func() { cancel(); <-done }()
+			for b := range ch {
+				if b.err != nil {
+					return b.err
+				}
+				if err := write(b.rows); err != nil {
+					return err
+				}
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		actual, err := count()
+		if err != nil {
+			return err
+		}
+		if result.SyncedRows+skipped != total || actual != base+result.SyncedRows {
+			return fmt.Errorf("行数校验失败，源 %d，写入 %d，目标新增 %d", total, result.SyncedRows, actual-base)
+		}
+		if err := waitForResume(ctx); err != nil {
+			return err
+		}
+		if skipped == 0 {
+			src, err := reader.digest(ctx, sourceDB, sourceTable, names)
+			if err != nil {
+				return fmt.Errorf("源表内容校验失败: %w", err)
+			}
+			dst, err := digest(ctx, tx, targetDB, targetTable, names)
+			if err != nil {
+				return fmt.Errorf("目标内容校验失败: %w", err)
+			}
+			if dst.sum != initial.sum+src.sum || dst.xor != (initial.xor^src.xor) {
+				return fmt.Errorf("表 %s 内容校验不一致，已取消本表写入", key)
+			}
+		}
+		if err := waitForResume(ctx); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		if skipped > 0 {
+			return fmt.Errorf("已写入 %d 行，跳过 %d 行，请核对", result.SyncedRows, skipped)
+		}
+		return nil
+	}()
 	return result
+}
+func rowError(n uint16) bool {
+	switch n {
+	case 1048, 1062, 1264, 1265, 1292, 1366, 1406, 1451, 1452, 3819:
+		return true
+	}
+	return false
 }
 
 // notifyTableFinished 统一发布单表结束事件（日志 + table_status），避免错误分支遗漏导致“假成功”
@@ -357,7 +320,7 @@ func (e *SyncEngine) SyncTablesParallelForTarget(ctx context.Context, reader *My
 				Database: t.SourceDB, Table: t.SourceTable,
 				Error: ctx.Err(),
 			}
-			e.notifyTableFinished(taskID, t.TargetTable, t.SourceTable, "failed", ctx.Err(), publishFn, onTableComplete)
+			e.notifyTableFinished(taskID, statusKey(targetID, t.TargetDB, t.TargetTable), t.SourceTable, "failed", ctx.Err(), publishFn, onTableComplete)
 			continue
 		default:
 		}
@@ -370,15 +333,20 @@ func (e *SyncEngine) SyncTablesParallelForTarget(ctx context.Context, reader *My
 			defer func() { <-sem }()
 			defer func() {
 				if r := recover(); r != nil {
+					results[idx].Error = fmt.Errorf("同步异常: %v", r)
 					log.Printf("[SyncEngine] panic syncing %s.%s: %v", task.SourceDB, task.SourceTable, r)
-					e.notifyTableFinished(taskID, task.TargetTable, task.SourceTable, "failed", fmt.Errorf("panic: %v", r), publishFn, onTableComplete)
+					e.notifyTableFinished(taskID, statusKey(targetID, task.TargetDB, task.TargetTable), task.SourceTable, "failed", fmt.Errorf("panic: %v", r), publishFn, onTableComplete)
 				}
 			}()
 
 			result := e.SyncTableForTarget(ctx, reader, writer,
 				task.SourceDB, task.SourceTable,
 				task.TargetDB, task.TargetTable,
-				task.Fields, task.BatchSize, taskID, targetID, tableTimeoutMin, publishFn, onTableComplete)
+				task.Fields, task.BatchSize, taskID, targetID, tableTimeoutMin, publishFn, func(id, table, src, status string) {
+					if onTableComplete != nil {
+						onTableComplete(id, statusKey(targetID, task.TargetDB, table), src, status)
+					}
+				})
 			results[idx] = *result
 		}(i, t)
 	}

@@ -13,7 +13,8 @@ import (
 
 // TaskService 任务管理服务
 type TaskService struct {
-	db *gorm.DB
+	online func(*models.SyncTask, *UpdateTaskRequest) error
+	db     *gorm.DB
 }
 
 // NewTaskService 创建任务服务
@@ -39,10 +40,37 @@ type TaskConfig struct {
 func (c *TaskConfig) GetEffectiveMappings(targetID string) []DatabaseMapping {
 	for _, t := range c.Targets {
 		if t.TargetID == targetID {
-			return t.DatabaseMappings
+			return selectedMappings(t.DatabaseMappings)
 		}
 	}
-	return c.DatabaseMappings // 回退到旧格式
+	if len(c.Targets) > 0 {
+		return nil
+	}
+	return selectedMappings(c.DatabaseMappings) // 回退到旧格式
+}
+
+// Old configurations may omit selected entirely. Preserve that representation.
+func selectedMappings(in []DatabaseMapping) []DatabaseMapping {
+	var out []DatabaseMapping
+	for _, m := range in {
+		anySelected := false
+		for _, t := range m.Tables {
+			anySelected = anySelected || t.Selected
+		}
+		if anySelected {
+			var tables []TableMapping
+			for _, t := range m.Tables {
+				if t.Selected {
+					tables = append(tables, t)
+				}
+			}
+			m.Tables = tables
+		}
+		if len(m.Tables) > 0 {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // GetTargetIDs 获取所有目标 ID
@@ -84,8 +112,8 @@ type TableMapping struct {
 
 // SyncConfig 同步策略配置
 type SyncConfig struct {
-	ErrorStrategy       string `json:"error_strategy"`        // skip/pause
-	TableExistsStrategy string `json:"table_exists_strategy"` // drop/truncate/append/structure_only
+	ErrorStrategy       string `json:"error_strategy"`        // stop/skip
+	TableExistsStrategy string `json:"table_exists_strategy"` // drop/truncate/delete/append/structure_only
 	SyncStructureOnly   bool   `json:"sync_structure_only"`
 	BinlogPositionMode  string `json:"binlog_position_mode"`  // position/gtid
 	TableTimeoutMinutes int    `json:"table_timeout_minutes"` // 单表同步超时（分钟，0=不限）
@@ -104,11 +132,12 @@ type CreateTaskRequest struct {
 
 // UpdateTaskRequest 更新任务请求
 type UpdateTaskRequest struct {
-	Name     string      `json:"name"`
-	Mode     string      `json:"mode"`
-	SourceID string      `json:"source_id"`
-	TargetID string      `json:"target_id"`
-	Config   *TaskConfig `json:"config"`
+	ExpectedPlan string      `json:"expected_plan"`
+	Name         string      `json:"name"`
+	Mode         string      `json:"mode"`
+	SourceID     string      `json:"source_id"`
+	TargetID     string      `json:"target_id"`
+	Config       *TaskConfig `json:"config"`
 }
 
 // UpdateTaskConfigRequest 更新任务配置请求（向导提交）
@@ -202,16 +231,24 @@ func (s *TaskService) GetByID(id string) (*models.SyncTask, error) {
 	return &task, nil
 }
 
-// Update 更新任务（仅 idle 状态可更新）
+// Update 更新任务
 func (s *TaskService) Update(id string, req *UpdateTaskRequest) (*models.SyncTask, error) {
 	var task models.SyncTask
 	if err := s.db.First(&task, "id = ?", id).Error; err != nil {
 		return nil, fmt.Errorf("任务不存在: %w", err)
 	}
 
-	// 运行中不允许修改
+	if req.ExpectedPlan != "" && (!task.IsRunning || req.ExpectedPlan != task.CheckpointPlan) {
+		return nil, fmt.Errorf("任务已停止或配置已变化，请刷新后重试")
+	}
 	if task.IsRunning {
-		return nil, fmt.Errorf("任务正在运行中，无法修改")
+		if s.online == nil {
+			return nil, fmt.Errorf("不支持在线调整")
+		}
+		if err := s.online(&task, req); err != nil {
+			return nil, err
+		}
+		return s.GetByID(id)
 	}
 
 	updates := map[string]interface{}{}
@@ -233,6 +270,9 @@ func (s *TaskService) Update(id string, req *UpdateTaskRequest) (*models.SyncTas
 			return nil, fmt.Errorf("配置序列化失败: %w", err)
 		}
 		updates["config"] = string(configJSON)
+		if len(req.Config.Targets) > 0 {
+			updates["target_id"] = req.Config.Targets[0].TargetID
+		}
 	}
 	updates["updated_at"] = time.Now()
 
@@ -248,12 +288,6 @@ func (s *TaskService) Delete(id string) error {
 	var task models.SyncTask
 	if err := s.db.First(&task, "id = ?", id).Error; err != nil {
 		return fmt.Errorf("任务不存在: %w", err)
-	}
-
-	// 状态不一致时自动修正 is_running
-	if task.IsRunning && task.Status != "running" {
-		s.db.Model(&task).Update("is_running", false)
-		task.IsRunning = false
 	}
 
 	if task.IsRunning {
@@ -377,7 +411,10 @@ func (s *TaskService) UpdateConfig(id string, req *UpdateTaskConfigRequest) erro
 		return fmt.Errorf("任务不存在: %w", err)
 	}
 	if task.IsRunning {
-		return fmt.Errorf("任务正在运行中，无法修改配置")
+		if s.online == nil {
+			return fmt.Errorf("不支持在线调整")
+		}
+		return s.online(&task, &UpdateTaskRequest{SourceID: req.SourceID, TargetID: req.TargetID, Config: &TaskConfig{Targets: req.Targets, DatabaseMappings: req.DatabaseMappings, SyncConfig: req.SyncConfig, Runtime: req.Runtime}})
 	}
 
 	// 兼容 TargetIDs 和 TargetID
@@ -394,9 +431,7 @@ func (s *TaskService) UpdateConfig(id string, req *UpdateTaskConfigRequest) erro
 	if targetID != "" {
 		updates["target_id"] = targetID
 	}
-	if req.SyncConfig.ErrorStrategy != "" {
-		updates["sync_mode"] = "incremental" // 根据策略判断，或让前端传
-	}
+
 	updates["updated_at"] = time.Now()
 
 	// 构建 config JSON（支持多目标和单目标格式）

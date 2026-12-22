@@ -185,7 +185,14 @@ func (m *TaskProgressManager) FailTask(taskID string) {
 func (m *TaskProgressManager) GetProgress(taskID string) *TaskProgress {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.tasks[taskID]
+	p := m.tasks[taskID]
+	if p == nil {
+		return nil
+	}
+	data, _ := json.Marshal(p)
+	var out TaskProgress
+	_ = json.Unmarshal(data, &out)
+	return &out
 }
 
 // RemoveProgress 移除进度（任务停止后清理）
@@ -300,17 +307,6 @@ func (m *TaskProgressManager) CompleteTarget(taskID, targetID string) {
 	}
 	tp.Status = "completed"
 
-	// 检查是否所有目标都完成
-	allDone := true
-	for _, ts := range m.tasks[taskID].TargetStats {
-		if ts.Status != "completed" {
-			allDone = false
-			break
-		}
-	}
-	if allDone {
-		m.tasks[taskID].Status = "completed"
-	}
 	m.publish(taskID)
 }
 
@@ -356,6 +352,18 @@ func (m *TaskProgressManager) publish(taskID string) {
 	if p == nil {
 		return
 	}
+	if len(p.TargetStats) > 0 {
+		p.TotalTables = 0
+		p.TotalRows = 0
+		p.CompletedTables = 0
+		p.SyncedRows = 0
+		for _, t := range p.TargetStats {
+			p.TotalTables += t.TotalTables
+			p.TotalRows += t.TotalRows
+			p.CompletedTables += t.CompletedTables
+			p.SyncedRows += t.SyncedRows
+		}
+	}
 	data, _ := json.Marshal(p)
 	m.eventBus.Publish("task.progress", map[string]interface{}{
 		"task_id":  taskID,
@@ -392,4 +400,13 @@ func extractTable(tableKey string) string {
 // TableKey 生成表唯一键
 func TableKey(db, table string) string {
 	return fmt.Sprintf("%s.%s", db, table)
+}
+
+func (m *TaskProgressManager) setStatus(id, status string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p := m.tasks[id]; p != nil {
+		p.Status = status
+		m.publish(id)
+	}
 }

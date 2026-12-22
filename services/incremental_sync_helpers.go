@@ -1,53 +1,30 @@
 package services
 
 import (
+	"crypto/rand"
+	"encoding/binary"
+	"fmt"
 	"github.com/go-mysql-org/go-mysql/canal"
+	driver "github.com/go-sql-driver/mysql"
+	"regexp"
 )
 
-// buildCanalConfig 构建 Canal 配置
-func buildCanalConfig(sourceDSN string) *canal.Config {
-	return &canal.Config{
-		Addr:     extractHost(sourceDSN),
-		User:     extractUser(sourceDSN),
-		Password: extractPassword(sourceDSN),
+func canalConfig(dsn string, m *ConsumerMapper) (*canal.Config, error) {
+	cfg, err := driver.ParseDSN(dsn)
+	if err != nil {
+		return nil, err
 	}
-}
-
-// extractHost 从 DSN 提取 host:port
-func extractHost(dsn string) string {
-	for i := 0; i < len(dsn); i++ {
-		if dsn[i] == '@' && i+1 < len(dsn) && dsn[i+1] == 't' {
-			start := i + 5 // skip @tcp(
-			for j := start; j < len(dsn); j++ {
-				if dsn[j] == ')' {
-					return dsn[start:j]
-				}
-			}
-		}
+	if cfg.Net != "tcp" {
+		return nil, fmt.Errorf("增量复制要求 TCP 连接")
 	}
-	return "127.0.0.1:3306"
-}
-
-// extractUser 从 DSN 提取用户名
-func extractUser(dsn string) string {
-	for i := 0; i < len(dsn); i++ {
-		if dsn[i] == ':' {
-			return dsn[:i]
-		}
+	var seed [4]byte
+	if _, err := rand.Read(seed[:]); err != nil {
+		return nil, err
 	}
-	return "root"
-}
-
-// extractPassword 从 DSN 提取密码
-func extractPassword(dsn string) string {
-	start := -1
-	for i := 0; i < len(dsn); i++ {
-		if dsn[i] == ':' && start == -1 {
-			start = i + 1
-		}
-		if dsn[i] == '@' && start != -1 {
-			return dsn[start:i]
-		}
+	// Backpressure should reach MySQL before a slow target builds a large local backlog.
+	c := &canal.Config{EventCacheCount: 128, Addr: cfg.Addr, User: cfg.User, Password: cfg.Passwd, Flavor: "mysql", ServerID: binary.BigEndian.Uint32(seed[:]) | 1, DisableRetrySync: true, UseDecimal: true}
+	for key := range m.routes {
+		c.IncludeTableRegex = append(c.IncludeTableRegex, "^"+regexp.QuoteMeta(key)+"$")
 	}
-	return ""
+	return c, nil
 }

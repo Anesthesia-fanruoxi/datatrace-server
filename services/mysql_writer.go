@@ -10,23 +10,15 @@ import (
 
 // MySQLWriter 批量写入器
 type MySQLWriter struct {
-	db *sql.DB
+	db         *sql.DB
+	tx         *sql.Tx
+	skip       bool
+	appendMode bool
 }
 
 // NewMySQLWriter 创建写入器
 func NewMySQLWriter(db *sql.DB) *MySQLWriter {
 	return &MySQLWriter{db: db}
-}
-
-// CreateTable 在目标库创建表（使用源表 DDL）
-func (w *MySQLWriter) CreateTable(ctx context.Context, targetDB, targetTable, ddl string) error {
-	// 替换源库名为目标库名
-	ddl = strings.ReplaceAll(ddl, "`", "")
-	exec := fmt.Sprintf("CREATE TABLE IF NOT EXISTS `%s`.`%s` LIKE (%s)", targetDB, targetTable, ddl)
-	// 简化：直接用原始 DDL 但替换库名
-	exec = fmt.Sprintf("USE `%s`; %s", targetDB, ddl)
-	_, err := w.db.ExecContext(ctx, exec)
-	return err
 }
 
 // DropTable 删除目标表
@@ -43,12 +35,9 @@ func (w *MySQLWriter) TruncateTable(ctx context.Context, database, table string)
 
 // CreateDatabase 创建目标数据库
 func (w *MySQLWriter) CreateDatabase(ctx context.Context, database string) error {
-	common.LogInfo("【CreateDatabase】执行: CREATE DATABASE IF NOT EXISTS `%s`", database)
 	_, err := w.db.ExecContext(ctx, fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s`", database))
 	if err != nil {
-		common.LogError("【CreateDatabase】❌ 失败: %v", err)
-	} else {
-		common.LogInfo("【CreateDatabase】✅ 成功: %s", database)
+		common.LogError("【CreateDatabase】❌ %s: %v", database, err)
 	}
 	return err
 }
@@ -59,16 +48,29 @@ func (w *MySQLWriter) BatchInsert(ctx context.Context, database, table string, c
 		return nil
 	}
 
+	if len(columns) == 0 {
+		return fmt.Errorf("没有可写字段")
+	}
+	var runner interface {
+		ExecContext(context.Context, string, ...any) (sql.Result, error)
+	} = w.db
+	if w.tx != nil {
+		runner = w.tx
+	}
 	cols := make([]string, len(columns))
 	for i, c := range columns {
-		cols[i] = fmt.Sprintf("`%s`", c)
+		cols[i] = ident(c)
 	}
 
 	// 单行占位符
 	placeholders := "(" + strings.Repeat("?,", len(columns)-1) + "?)"
 
-	// 分批拼接多值 INSERT（MySQL 限制 65535 占位符）
+	// 分批拼接多值 INSERT
+	// 占位符上限 65535，同时单条 SQL 不超过 ~10000 行避免超大包
 	maxRowsPerStmt := 65535 / len(columns)
+	if maxRowsPerStmt > 10000 {
+		maxRowsPerStmt = 10000
+	}
 	if maxRowsPerStmt < 1 {
 		maxRowsPerStmt = 1
 	}
@@ -94,8 +96,12 @@ func (w *MySQLWriter) BatchInsert(ctx context.Context, database, table string, c
 			strings.Join(cols, ","),
 			strings.Join(allPlaceholders, ","))
 
-		if _, err := w.db.ExecContext(ctx, query, allValues...); err != nil {
+		res, err := runner.ExecContext(ctx, query, allValues...)
+		if err != nil {
 			return fmt.Errorf("批量插入失败 (offset=%d): %w", start, err)
+		}
+		if affected, err := res.RowsAffected(); err != nil || affected != int64(len(batch)) {
+			return fmt.Errorf("批次写入行数不匹配，期望 %d，实际 %d", len(batch), affected)
 		}
 	}
 	return nil

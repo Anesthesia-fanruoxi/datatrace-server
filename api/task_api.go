@@ -22,19 +22,20 @@ func NewTaskAPI(svc *services.TaskService) *TaskAPI {
 
 // taskResponse 任务响应 DTO，Config 以对象形式输出
 type taskResponse struct {
-	ID          string          `json:"id"`
-	Name        string          `json:"name"`
-	Remark      string          `json:"remark"`
-	SourceID    string          `json:"source_id"`
-	TargetID    string          `json:"target_id"`
-	SourceType  string          `json:"source_type"`
-	TargetType  string          `json:"target_type"`
-	Config      json.RawMessage `json:"config"`
-	Status      string          `json:"status"`
-	IsRunning   bool            `json:"is_running"`
-	SyncMode    string          `json:"sync_mode"`
-	CurrentStep string          `json:"current_step"`
-	QueueType   string          `json:"queue_type"`
+	MappingVersion string          `json:"mapping_version"`
+	ID             string          `json:"id"`
+	Name           string          `json:"name"`
+	Remark         string          `json:"remark"`
+	SourceID       string          `json:"source_id"`
+	TargetID       string          `json:"target_id"`
+	SourceType     string          `json:"source_type"`
+	TargetType     string          `json:"target_type"`
+	Config         json.RawMessage `json:"config"`
+	Status         string          `json:"status"`
+	IsRunning      bool            `json:"is_running"`
+	SyncMode       string          `json:"sync_mode"`
+	CurrentStep    string          `json:"current_step"`
+	QueueType      string          `json:"queue_type"`
 
 	IncrementalEnabled       bool   `json:"incremental_enabled"`
 	SnapshotBinlogFile       string `json:"snapshot_binlog_file"`
@@ -60,6 +61,7 @@ func toTaskResponse(task *models.SyncTask) taskResponse {
 	}
 
 	return taskResponse{
+		MappingVersion:           task.CheckpointPlan,
 		ID:                       task.ID,
 		Name:                     task.Name,
 		Remark:                   task.Remark,

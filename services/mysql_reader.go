@@ -4,12 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
 )
 
 // MySQLReader 分批读取器
 type MySQLReader struct {
-	db *sql.DB
+	db       *sql.DB
+	snapshot *readSnapshot
 }
 
 // NewMySQLReader 创建读取器
@@ -52,44 +54,10 @@ func (r *MySQLReader) GetColumns(ctx context.Context, database, table string) ([
 func (r *MySQLReader) GetRowCount(ctx context.Context, database, table string) (int64, error) {
 	query := fmt.Sprintf("SELECT COUNT(*) FROM `%s`.`%s`", database, table)
 	var count int64
-	err := r.db.QueryRowContext(ctx, query).Scan(&count)
+	conn, release := r.dataSource()
+	defer release()
+	err := conn.QueryRowContext(ctx, query).Scan(&count)
 	return count, err
-}
-
-// ReadBatch 分批读取数据
-func (r *MySQLReader) ReadBatch(ctx context.Context, database, table string, columns []string, offset, limit int) ([][]interface{}, error) {
-	cols := make([]string, len(columns))
-	for i, c := range columns {
-		cols[i] = fmt.Sprintf("`%s`", c)
-	}
-
-	query := fmt.Sprintf("SELECT %s FROM `%s`.`%s` ORDER BY 1 LIMIT ? OFFSET ?",
-		strings.Join(cols, ","), database, table)
-
-	rows, err := r.db.QueryContext(ctx, query, limit, offset)
-	if err != nil {
-		return nil, fmt.Errorf("读取数据失败: %w", err)
-	}
-	defer rows.Close()
-
-	colTypes, err := rows.ColumnTypes()
-	if err != nil {
-		return nil, err
-	}
-
-	var result [][]interface{}
-	for rows.Next() {
-		values := make([]interface{}, len(colTypes))
-		scanArgs := make([]interface{}, len(colTypes))
-		for i := range values {
-			scanArgs[i] = &values[i]
-		}
-		if err := rows.Scan(scanArgs...); err != nil {
-			return nil, err
-		}
-		result = append(result, values)
-	}
-	return result, rows.Err()
 }
 
 // GetCreateTableDDL 获取建表 DDL
@@ -160,10 +128,10 @@ func (r *MySQLReader) GetDatabases(ctx context.Context) ([]string, error) {
 }
 
 // EstimateBatchSize 根据表平均行大小动态计算批次行数
-// targetBytes: 每批目标内存（默认16MB），maxBatch: 用户配置的上限
+// targetBytes: 每批目标内存（约10MB），maxBatch: 用户配置的上限
 func (r *MySQLReader) EstimateBatchSize(ctx context.Context, database, table string, maxBatch int) int {
 	if maxBatch <= 0 {
-		maxBatch = 50000
+		maxBatch = 20000
 	}
 
 	var avgRowLen sql.NullInt64
@@ -173,17 +141,149 @@ func (r *MySQLReader) EstimateBatchSize(ctx context.Context, database, table str
 		return maxBatch // 查不到则用上限
 	}
 
-	const targetBytes int64 = 16 * 1024 * 1024 // 16MB
+	const targetBytes int64 = 10 * 1024 * 1024 // 10MB
 	batch := int(targetBytes / avgRowLen.Int64)
 
 	// 限制范围
-	if batch < 500 {
-		batch = 500
+	if batch < 1 {
+		batch = 1
 	}
 	if batch > maxBatch {
 		batch = maxBatch
 	}
 	return batch
+}
+
+// GetPrimaryKeys 获取表的主键列名（按序号排序）
+func (r *MySQLReader) GetPrimaryKeys(ctx context.Context, database, table string) ([]string, error) {
+	query := `SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE
+		WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND CONSTRAINT_NAME = 'PRIMARY'
+		ORDER BY ORDINAL_POSITION`
+	rows, err := r.db.QueryContext(ctx, query, database, table)
+	if err != nil {
+		return nil, fmt.Errorf("获取主键失败: %w", err)
+	}
+	defer rows.Close()
+	var pks []string
+	for rows.Next() {
+		var col string
+		if err := rows.Scan(&col); err != nil {
+			return nil, err
+		}
+		pks = append(pks, col)
+	}
+	return pks, rows.Err()
+}
+
+// ReadBatchByKeyset 基于主键游标分批读取（替代 OFFSET，性能恒定）
+// cursor 为上一批最后一行的主键值，nil 表示从头开始
+func (r *MySQLReader) ReadBatchByKeyset(ctx context.Context, database, table string, columns, pkCols []string, cursor []interface{}, limit int) ([][]interface{}, []interface{}, error) {
+	if len(pkCols) == 0 || len(columns) == 0 || (cursor != nil && len(cursor) != len(pkCols)) {
+		return nil, nil, fmt.Errorf("分页参数无效")
+	}
+	readCols := append([]string(nil), columns...)
+	for _, pk := range pkCols {
+		if !slices.Contains(readCols, pk) {
+			readCols = append(readCols, pk)
+		}
+	}
+	cols := make([]string, len(readCols))
+	for i, c := range readCols {
+		cols[i] = ident(c)
+	}
+	conn, release := r.dataSource()
+	defer release()
+	pkOrder := quoteColumns(pkCols)
+
+	var query string
+	var args []interface{}
+
+	if cursor == nil {
+		query = fmt.Sprintf("SELECT %s FROM `%s`.`%s` ORDER BY %s LIMIT ?",
+			strings.Join(cols, ","), database, table, pkOrder)
+		args = []interface{}{limit}
+	} else {
+		where := buildPKWhere(pkCols)
+		query = fmt.Sprintf("SELECT %s FROM `%s`.`%s` WHERE %s ORDER BY %s LIMIT ?",
+			strings.Join(cols, ","), database, table, where, pkOrder)
+		// 复合主键 WHERE 每个条件组都需要完整的 cursor 值
+		args = make([]interface{}, 0, len(cursor)*len(cursor)+1)
+		for i := 0; i < len(pkCols); i++ {
+			args = append(args, cursor[:i+1]...)
+		}
+		args = append(args, limit)
+	}
+
+	rows, err := conn.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("读取数据失败: %w", err)
+	}
+	defer rows.Close()
+
+	colTypes, err := rows.ColumnTypes()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// 建立主键列名 → 结果集索引的映射
+	pkIdxMap := make(map[string]int, len(pkCols))
+	for _, pk := range pkCols {
+		for i, ct := range colTypes {
+			if ct.Name() == pk {
+				pkIdxMap[pk] = i
+				break
+			}
+		}
+	}
+
+	var result [][]interface{}
+	var lastPKValues []interface{}
+	for rows.Next() {
+		values := make([]interface{}, len(colTypes))
+		scanArgs := make([]interface{}, len(colTypes))
+		for i := range values {
+			scanArgs[i] = &values[i]
+		}
+		if err := rows.Scan(scanArgs...); err != nil {
+			return nil, nil, err
+		}
+		lastPKValues = make([]interface{}, len(pkCols))
+		for i, pk := range pkCols {
+			if idx, ok := pkIdxMap[pk]; ok {
+				lastPKValues[i] = values[idx]
+			}
+		}
+		result = append(result, values[:len(columns)])
+	}
+	return result, lastPKValues, rows.Err()
+}
+
+// buildPKWhere 构建主键游标 WHERE 条件
+// 单列: "pk > ?"
+// 多列: "(pk1 > ? OR (pk1 = ? AND pk2 > ?) OR ...)"
+func buildPKWhere(pkCols []string) string {
+	if len(pkCols) == 1 {
+		return ident(pkCols[0]) + " > ?"
+	}
+	var parts []string
+	for i := 0; i < len(pkCols); i++ {
+		var conds []string
+		for j := 0; j < i; j++ {
+			conds = append(conds, ident(pkCols[j])+" = ?")
+		}
+		conds = append(conds, ident(pkCols[i])+" > ?")
+		parts = append(parts, strings.Join(conds, " AND "))
+	}
+	return "(" + strings.Join(parts, " OR ") + ")"
+}
+
+// quoteColumns 用反引号包裹列名并用逗号连接
+func quoteColumns(cols []string) string {
+	quoted := make([]string, len(cols))
+	for i, c := range cols {
+		quoted[i] = ident(c)
+	}
+	return strings.Join(quoted, ",")
 }
 
 // GetTables 获取指定数据库的表列表

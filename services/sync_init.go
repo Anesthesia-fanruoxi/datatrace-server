@@ -38,121 +38,10 @@ func (s *SyncInitializer) InitTargetDatabase(ctx context.Context, targetDB strin
 	return s.writer.CreateDatabase(ctx, targetDB)
 }
 
-// InitTargetTable 根据策略初始化目标表
-func (s *SyncInitializer) InitTargetTable(ctx context.Context, sourceDB, sourceTable, targetDB, targetTable string, strategy string, columns []string) error {
-	common.LogDebug("【InitTable】开始初始化表: %s.%s -> %s.%s, 策略: %s, 字段数: %d", sourceDB, sourceTable, targetDB, targetTable, strategy, len(columns))
-
-	// 确保连接在目标库上下文
-	if err := s.writer.ExecDDL(ctx, fmt.Sprintf("USE `%s`", targetDB)); err != nil {
-		common.LogError("【InitTable】❌ 切换目标库失败: %v", err)
-		return fmt.Errorf("切换目标库失败: %w", err)
-	}
-
-	// 获取源表 DDL
-	ddl, err := s.reader.GetCreateTableDDL(ctx, sourceDB, sourceTable)
-	if err != nil {
-		common.LogError("【InitTable】❌ 获取源表 DDL 失败: %v", err)
-		return fmt.Errorf("获取源表DDL失败: %w", err)
-	}
-
-	// 替换库名和表名
-	ddl = replaceTableRef(ddl, sourceDB, targetDB, sourceTable, targetTable)
-
-	// 字段过滤：如果指定了字段列表，过滤 DDL
-	if len(columns) > 0 {
-		ddl = filterDDLColumns(ddl, columns)
-		common.LogDebug("【InitTable】字段过滤: 保留 %d 个字段", len(columns))
-	}
-
-	// 检查目标表是否存在
-	common.LogDebug("【InitTable】正在检查目标表是否存在: %s.%s", targetDB, targetTable)
-	exists, err := s.writer.TableExists(ctx, targetDB, targetTable)
-	if err != nil {
-		common.LogError("【InitTable】❌ 检查目标表存在失败: %v", err)
-		return fmt.Errorf("检查目标表存在失败: %w", err)
-	}
-	common.LogDebug("【InitTable】目标表 %s.%s 存在状态: %v", targetDB, targetTable, exists)
-
-	switch strategy {
-	case "drop":
-		common.LogDebug("【InitTable】策略: drop, 表存在=%v", exists)
-		if exists {
-			common.LogDebug("【InitTable】正在删除目标表: %s.%s", targetDB, targetTable)
-			if err := s.writer.DropTable(ctx, targetDB, targetTable); err != nil {
-				common.LogError("【InitTable】❌ 删除目标表失败: %v", err)
-				return fmt.Errorf("删除目标表失败: %w", err)
-			}
-			common.LogDebug("【InitTable】✅ 目标表已删除")
-		}
-		common.LogDebug("【InitTable】正在执行 DDL 创建表")
-		if err := s.writer.ExecDDL(ctx, ddl); err != nil {
-			common.LogError("【InitTable】❌ 创建表失败: %v", err)
-			return err
-		}
-		common.LogDebug("【InitTable】✅ 表创建成功")
-
-	case "truncate":
-		common.LogDebug("【InitTable】策略: truncate, 表存在=%v", exists)
-		if exists {
-			common.LogDebug("【InitTable】正在清空目标表: %s.%s", targetDB, targetTable)
-			if err := s.writer.TruncateTable(ctx, targetDB, targetTable); err != nil {
-				common.LogError("【InitTable】❌ 清空目标表失败: %v", err)
-				return err
-			}
-			common.LogDebug("【InitTable】✅ 目标表已清空")
-		} else {
-			common.LogDebug("【InitTable】正在执行 DDL 创建表")
-			if err := s.writer.ExecDDL(ctx, ddl); err != nil {
-				common.LogError("【InitTable】❌ 创建表失败: %v", err)
-				return err
-			}
-			common.LogDebug("【InitTable】✅ 表创建成功")
-		}
-
-	case "append":
-		common.LogDebug("【InitTable】策略: append, 表存在=%v", exists)
-		if !exists {
-			common.LogDebug("【InitTable】正在执行 DDL 创建表")
-			if err := s.writer.ExecDDL(ctx, ddl); err != nil {
-				common.LogError("【InitTable】❌ 创建表失败: %v", err)
-				return err
-			}
-			common.LogDebug("【InitTable】✅ 表创建成功")
-		} else {
-			common.LogDebug("【InitTable】⚠️ 表已存在，追加模式跳过创建")
-		}
-
-	case "structure_only":
-		common.LogDebug("【InitTable】策略: structure_only, 表存在=%v", exists)
-		if exists {
-			common.LogDebug("【InitTable】正在删除目标表: %s.%s", targetDB, targetTable)
-			if err := s.writer.DropTable(ctx, targetDB, targetTable); err != nil {
-				common.LogError("【InitTable】❌ 删除目标表失败: %v", err)
-				return fmt.Errorf("删除目标表失败: %w", err)
-			}
-			common.LogDebug("【InitTable】✅ 目标表已删除")
-		}
-		common.LogDebug("【InitTable】正在执行 DDL 创建表（仅结构）")
-		if err := s.writer.ExecDDL(ctx, ddl); err != nil {
-			common.LogError("【InitTable】❌ 创建表失败: %v", err)
-			return err
-		}
-		common.LogDebug("【InitTable】✅ 表结构创建成功")
-
-	default:
-		common.LogError("【InitTable】❌ 未知的表策略: %s", strategy)
-		return fmt.Errorf("未知的表策略: %s", strategy)
-	}
-
-	common.LogDebug("【InitTable】✅ 表 %s.%s 初始化完成", targetDB, targetTable)
-	return nil
-}
-
 // InitAllTargets 初始化目标数据库和表（内部自动解析 DDL 外键依赖并拓扑排序建表）
 // mappings 为当前目标的库表映射（多目标时已由调用方结合 TaskConfig.GetEffectiveMappings 解析），config 仅用于读取 SyncConfig 策略
 func (s *SyncInitializer) InitAllTargets(ctx context.Context, config *TaskConfig, mappings []DatabaseMapping, targetDSN string, taskID string) error {
-	common.LogInfo("【SyncInit】开始初始化目标库表（%d 个库映射）", len(mappings))
-	common.LogDebug("【SyncInit】目标 DSN: %s", targetDSN)
+	s.publishLog(taskID, "initialize", fmt.Sprintf("开始初始化目标库表（%d 个库映射）", len(mappings)))
 
 	// 保护性检查：mappings 为空意味着任务配置与运行时解析不一致（旧格式字段空、多目标取错 targetID 等），
 	// 若直接空转会导致“没建库没建表但日志报完成”的假成功，必须直接报错
@@ -257,10 +146,20 @@ func (s *SyncInitializer) InitAllTargets(ctx context.Context, config *TaskConfig
 					return
 				}
 				processedDDL := replaceTableRef(rawDDL, info.SourceDB, info.TargetDB, info.SourceTable, info.TargetTable)
+				if processedDDL == rawDDL {
+					errCh <- fmt.Errorf("不支持的建表语句 %s", key)
+					return
+				}
+				refs := extractDDLReferences(rawDDL)
+				for _, ref := range refs {
+					if parent, ok := tblMap[TableKey(info.SourceDB, ref)]; ok {
+						processedDDL = strings.ReplaceAll(processedDDL, "REFERENCES "+ident(ref)+" ", "REFERENCES "+qualified(parent.TargetDB, parent.TargetTable)+" ")
+					}
+				}
 				if len(info.Columns) > 0 {
 					processedDDL = filterDDLColumns(processedDDL, info.Columns)
 				}
-				resultCh <- ddlResult{key: key, processed: processedDDL, refs: extractDDLReferences(processedDDL)}
+				resultCh <- ddlResult{key: key, processed: processedDDL, refs: refs}
 			}(k, info)
 		}
 		wg.Wait()
@@ -283,16 +182,31 @@ func (s *SyncInitializer) InitAllTargets(ctx context.Context, config *TaskConfig
 
 	// ─── 拓扑排序建表顺序 ───
 	buildOrder := topoSortDDL(allTbls, ddlDeps)
-	if len(buildOrder) < len(allTbls) {
-		common.LogWarn("【SyncInit】⚠️ 拓扑排序检测到循环依赖，部分表将按原始顺序建表")
-	}
 
 	// DROP/structure_only 策略：按逆拓扑序删表（子表先删，父表后删）
-	if strategy == "drop" || strategy == "structure_only" {
+	if len(buildOrder) != len(allTbls) {
+		return fmt.Errorf("无法解析全部表依赖")
+	}
+	if strategy == "drop" || strategy == "structure_only" || strategy == "delete" {
 		for i := len(buildOrder) - 1; i >= 0; i-- {
 			key := buildOrder[i]
 			info, ok := tblMap[key]
 			if !ok {
+				continue
+			}
+			if err := waitForResume(ctx); err != nil {
+				return err
+			}
+			if strategy == "delete" {
+				exists, err := s.writer.TableExists(ctx, info.TargetDB, info.TargetTable)
+				if err != nil {
+					return err
+				}
+				if exists {
+					if err := s.writer.ExecDDL(ctx, "DELETE FROM "+qualified(info.TargetDB, info.TargetTable)); err != nil {
+						return err
+					}
+				}
 				continue
 			}
 			if err := s.writer.DropTable(ctx, info.TargetDB, info.TargetTable); err != nil {
@@ -306,6 +220,9 @@ func (s *SyncInitializer) InitAllTargets(ctx context.Context, config *TaskConfig
 		info, ok := tblMap[key]
 		if !ok {
 			continue
+		}
+		if err := waitForResume(ctx); err != nil {
+			return err
 		}
 		ddl := ddlMap[key]
 		common.LogDebug("【SyncInit】  处理表: %s.%s -> %s.%s", info.SourceDB, info.SourceTable, info.TargetDB, info.TargetTable)
@@ -323,36 +240,12 @@ func (s *SyncInitializer) InitAllTargets(ctx context.Context, config *TaskConfig
 	}
 
 	s.publishLog(taskID, "initialize", "库表结构初始化完成")
-	common.LogInfo("【SyncInit】✅✅✅ 所有目标数据库和表初始化完成！")
 	return nil
 }
 
 // replaceTableRef 替换 DDL 中的库名和表名引用
 func replaceTableRef(ddl, sourceDB, targetDB, sourceTable, targetTable string) string {
-	result := ddl
-	// 替换反引号包裹的库名
-	result = replaceIdentifier(result, sourceDB, targetDB)
-	// 如果表名不同则替换
-	if sourceTable != targetTable {
-		result = replaceIdentifier(result, sourceTable, targetTable)
-	}
-	return result
-}
-
-// replaceIdentifier 替换 SQL 中的标识符（反引号包裹的）
-func replaceIdentifier(sql, old, new string) string {
-	oldQuoted := fmt.Sprintf("`%s`", old)
-	newQuoted := fmt.Sprintf("`%s`", new)
-	result := ""
-	for i := 0; i < len(sql); i++ {
-		if i+len(oldQuoted) <= len(sql) && sql[i:i+len(oldQuoted)] == oldQuoted {
-			result += newQuoted
-			i += len(oldQuoted) - 1
-		} else {
-			result += string(sql[i])
-		}
-	}
-	return result
+	return strings.Replace(ddl, "CREATE TABLE "+ident(sourceTable)+" (", "CREATE TABLE "+qualified(targetDB, targetTable)+" (", 1)
 }
 
 // filterDDLColumns 过滤 CREATE TABLE DDL，只保留指定字段
@@ -471,9 +364,6 @@ func indexColumnsExist(indexLine string, keepCols map[string]bool) bool {
 
 // execCreateTable 使用已处理的 DDL 按策略建表
 func (s *SyncInitializer) execCreateTable(ctx context.Context, targetDB, targetTable, strategy, ddl string) error {
-	if err := s.writer.ExecDDL(ctx, fmt.Sprintf("USE `%s`", targetDB)); err != nil {
-		return fmt.Errorf("切换目标库失败: %w", err)
-	}
 	exists, err := s.writer.TableExists(ctx, targetDB, targetTable)
 	if err != nil {
 		return fmt.Errorf("检查表存在失败: %w", err)
@@ -491,7 +381,7 @@ func (s *SyncInitializer) execCreateTable(ctx context.Context, targetDB, targetT
 			return s.writer.TruncateTable(ctx, targetDB, targetTable)
 		}
 		return s.writer.ExecDDL(ctx, ddl)
-	case "append":
+	case "append", "delete":
 		if !exists {
 			return s.writer.ExecDDL(ctx, ddl)
 		}
@@ -582,15 +472,5 @@ func topoSortDDL(tables []string, deps []ddlDep) []string {
 		}
 	}
 
-	// 环中的表补充到末尾
-	orderedSet := make(map[string]bool)
-	for _, t := range ordered {
-		orderedSet[t] = true
-	}
-	for _, t := range tables {
-		if !orderedSet[t] {
-			ordered = append(ordered, t)
-		}
-	}
 	return ordered
 }

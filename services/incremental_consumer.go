@@ -3,129 +3,142 @@ package services
 import (
 	"context"
 	"database/sql"
+	"datatrace/models"
 	"errors"
 	"fmt"
-	"log"
+	"github.com/go-mysql-org/go-mysql/canal"
+	"github.com/go-mysql-org/go-mysql/mysql"
+	driver "github.com/go-sql-driver/mysql"
 	"sync"
-	"sync/atomic"
+	"time"
 )
 
-// IncrementalConsumer 增量消费引擎
-type IncrementalConsumer struct {
-	queue           BinlogQueue
-	handler         *EventSQLHandler
-	mapperPtr       atomic.Pointer[ConsumerMapper]
-	eventBus        *EventBus
-	taskID          string
-	strategy        string // skip/pause
-	eventsProcessed int64
-	eventsFailed    int64
-	mu              sync.Mutex
+type replicaTarget struct {
+	job                       *liveJob
+	checkpointID, database    string
+	db                        *sql.DB
+	id, task, version, table  string
+	useGTID, skip, sameServer bool
+	mapper                    *ConsumerMapper
+	config                    *canal.Config
+	run                       *syncRun
+}
+type syncRun struct {
+	dirty    bool
+	position mysql.Position
+	target   string
+	mu       sync.Mutex
+	stats    IncrementalStats
+	svc      *IncrementalSync
 }
 
-// NewIncrementalConsumer 创建消费引擎
-func NewIncrementalConsumer(queue BinlogQueue, db *sql.DB, mapper *ConsumerMapper, eventBus *EventBus, taskID string, strategy string) *IncrementalConsumer {
-	c := &IncrementalConsumer{
-		queue:    queue,
-		handler:  NewEventSQLHandler(db),
-		eventBus: eventBus,
-		taskID:   taskID,
-		strategy: strategy,
+func (s *replicaTarget) allowSkip(err error) bool {
+	var conflict *ConflictError
+	var me *driver.MySQLError
+	return s.skip && (errors.As(err, &conflict) || (errors.As(err, &me) && rowError(me.Number)))
+}
+func (s *replicaTarget) report(ctx context.Context, p mysql.Position, rows int64, skipped error) {
+	run := s.run
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	st := &run.stats
+	st.EventsReceived += rows
+	st.LastEventTime = time.Now().Format(time.RFC3339)
+	if skipped == nil {
+		st.EventsApplied += rows
+	} else {
+		st.EventsFailed += rows
+		run.svc.log(s.task, "error", fmt.Sprintf("目标 %s 已按配置跳过整个事务 (%d 行) %s: %v", s.id, rows, p, skipped))
 	}
-	c.mapperPtr.Store(mapper)
-	return c
+	run.dirty = true
+	run.position = p
+	run.target = s.id
 }
-
-// Consume 消费循环（阻塞直到 ctx 取消）
-func (c *IncrementalConsumer) Consume(ctx context.Context) error {
-	log.Printf("[Consumer] 开始消费 task=%s strategy=%s", c.taskID, c.strategy)
-
-	for {
+func (run *syncRun) flush(ctx context.Context) {
+	run.mu.Lock()
+	if !run.dirty {
+		run.mu.Unlock()
+		return
+	}
+	snapshot, p, id := run.stats, run.position, run.target
+	run.dirty = false
+	run.mu.Unlock()
+	st := &snapshot
+	if err := run.svc.db.WithContext(ctx).Model(&models.SyncTask{}).Where("id = ?", st.TaskID).UpdateColumns(map[string]any{"current_binlog_file": p.Name, "current_binlog_pos": p.Pos, "incremental_events_total": st.EventsReceived, "incremental_events_applied": st.EventsApplied}).Error; err != nil && ctx.Err() == nil {
+		run.svc.log(st.TaskID, "warn", fmt.Sprintf("更新增量统计失败: %v", err))
+	}
+	if run.svc.statsSvc != nil {
+		_ = run.svc.statsSvc.UpdateStats(ctx, st)
+	}
+	run.svc.eventBus.Publish("incremental.stats", map[string]any{"task_id": st.TaskID, "target_id": id, "events_processed": st.EventsApplied, "events_failed": st.EventsFailed, "queue_len": 0, "file": p.Name, "pos": p.Pos})
+}
+func (s *replicaTarget) save(ctx context.Context, tx *sql.Tx, p mysql.Position, g string) error {
+	_, err := tx.ExecContext(ctx, "INSERT INTO "+s.table+" (task_id,target_id,plan,bin_file,bin_pos,gtid) VALUES (?,?,?,?,?,?) ON DUPLICATE KEY UPDATE plan=VALUES(plan),bin_file=VALUES(bin_file),bin_pos=VALUES(bin_pos),gtid=VALUES(gtid)", s.task, s.checkpointID, s.version, p.Name, p.Pos, g)
+	return err
+}
+func (s *replicaTarget) load(ctx context.Context) (mysql.Position, string, error) {
+	var p mysql.Position
+	var g, version string
+	err := s.db.QueryRowContext(ctx, "SELECT plan,bin_file,bin_pos,gtid FROM "+s.table+" WHERE task_id=? AND target_id=?", s.task, s.checkpointID).Scan(&version, &p.Name, &p.Pos, &g)
+	if err != nil {
+		return p, g, err
+	}
+	if version != s.version || p.Name == "" || p.Pos < 4 {
+		return p, g, fmt.Errorf("目标 %s 位点无效或任务映射已变更", s.id)
+	}
+	return p, g, nil
+}
+func (s *replicaTarget) listen(ctx context.Context) error {
+	p, g, err := s.load(ctx)
+	if err != nil {
+		return err
+	}
+	c, err := canal.NewCanal(s.config)
+	if err != nil {
+		return err
+	}
+	l := &BinlogListener{ctx: ctx, sink: s, last: time.Now()}
+	c.SetEventHandler(l)
+	defer l.rollback()
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { defer close(done); c.Close() })
+	defer func() {
+		if stop() {
+			c.Close()
+		} else {
+			<-done
+		}
+	}()
+	if s.useGTID {
+		set, err := mysql.ParseGTIDSet(mysql.MySQLFlavor, g)
+		if err != nil {
+			return err
+		}
+		return c.StartFromGTID(set)
+	}
+	return c.RunFrom(p)
+}
+func (s *replicaTarget) consume(ctx context.Context) error {
+	for attempt := 0; ; attempt++ {
+		start := time.Now()
+		err := s.listen(ctx)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil {
+			err = fmt.Errorf("Binlog 连接意外结束")
+		}
+		if time.Since(start) > time.Minute {
+			attempt = 0
+		}
+		if attempt >= 4 {
+			return fmt.Errorf("目标 %s 增量同步失败，保留已提交位点: %w", s.id, err)
+		}
+		s.run.svc.log(s.task, "error", fmt.Sprintf("目标 %s 从已提交事务重试 (%d/4): %v", s.id, attempt+1, err))
 		select {
 		case <-ctx.Done():
-			log.Printf("[Consumer] 消费停止 task=%s processed=%d failed=%d",
-				c.taskID, atomic.LoadInt64(&c.eventsProcessed), atomic.LoadInt64(&c.eventsFailed))
 			return ctx.Err()
-		default:
+		case <-time.After(time.Second << attempt):
 		}
-
-		event, err := c.queue.Pop(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			log.Printf("[Consumer] 弹出事件失败: %v", err)
-			continue
-		}
-		if event == nil {
-			continue
-		}
-
-		if err := c.processEvent(event); err != nil {
-			atomic.AddInt64(&c.eventsFailed, 1)
-
-			// 冲突错误仅警告，不视为失败
-			var conflictErr *ConflictError
-			if errors.As(err, &conflictErr) {
-				log.Printf("[Consumer] 冲突警告 %s: %v", conflictErr.Table, conflictErr)
-				c.eventBus.Publish("incremental.conflict", map[string]interface{}{
-					"task_id": c.taskID, "table": conflictErr.Table,
-					"event": conflictErr.Event, "detail": conflictErr.Detail,
-				})
-			} else {
-				log.Printf("[Consumer] 处理事件失败 %s.%s %s: %v", event.Database, event.Table, event.Type, err)
-				c.eventBus.Publish("incremental.error", map[string]interface{}{
-					"task_id":  c.taskID,
-					"database": event.Database,
-					"table":    event.Table,
-					"type":     event.Type,
-					"error":    err.Error(),
-				})
-
-				if c.strategy == "pause" {
-					return fmt.Errorf("消费失败(pause策略): %w", err)
-				}
-			}
-			// skip 策略：继续下一条
-			continue
-		}
-
-		atomic.AddInt64(&c.eventsProcessed, 1)
-		c.queue.Ack(event)
-
-		// 定期上报统计
-		if atomic.LoadInt64(&c.eventsProcessed)%100 == 0 {
-			c.reportStats()
-		}
-	}
-}
-
-func (c *IncrementalConsumer) processEvent(event *BinlogEvent) error {
-	mapper := c.mapperPtr.Load()
-	targetDB, targetTable := mapper.MapTable(event.Database, event.Table)
-	return c.handler.ApplyEvent(event, targetDB, targetTable)
-}
-
-// UpdateMapper 原子替换映射器（运行时热更新）
-func (c *IncrementalConsumer) UpdateMapper(mapper *ConsumerMapper) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.mapperPtr.Store(mapper)
-}
-
-func (c *IncrementalConsumer) reportStats() {
-	c.eventBus.Publish("incremental.stats", map[string]interface{}{
-		"task_id":          c.taskID,
-		"events_processed": atomic.LoadInt64(&c.eventsProcessed),
-		"events_failed":    atomic.LoadInt64(&c.eventsFailed),
-		"queue_len":        c.queue.Len(),
-	})
-}
-
-// GetStats 获取消费统计
-func (c *IncrementalConsumer) GetStats() map[string]int64 {
-	return map[string]int64{
-		"events_processed": atomic.LoadInt64(&c.eventsProcessed),
-		"events_failed":    atomic.LoadInt64(&c.eventsFailed),
 	}
 }

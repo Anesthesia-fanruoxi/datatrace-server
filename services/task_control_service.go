@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"sync"
 
 	"gorm.io/gorm"
 )
@@ -23,8 +22,6 @@ type TaskControlService struct {
 	eventBus       *EventBus
 	logSvc         *TaskLogService
 	tableStatusSvc *TaskTableStatusService
-	stoppedMu      sync.Mutex
-	stopped        map[string]bool // taskID → 是否被手动停止
 }
 
 // NewTaskControlService 创建任务控制服务
@@ -40,7 +37,7 @@ func NewTaskControlService(
 	logSvc *TaskLogService,
 	tableStatusSvc *TaskTableStatusService,
 ) *TaskControlService {
-	return &TaskControlService{
+	ctl := &TaskControlService{
 		db:             db,
 		taskSvc:        taskSvc,
 		credSvc:        credSvc,
@@ -52,6 +49,10 @@ func NewTaskControlService(
 		logSvc:         logSvc,
 		tableStatusSvc: tableStatusSvc,
 	}
+	if taskSvc != nil && incrSync != nil {
+		taskSvc.online = ctl.updateLive
+	}
+	return ctl
 }
 
 // Start 启动任务
@@ -65,15 +66,6 @@ func (s *TaskControlService) Start(taskID string) error {
 		return fmt.Errorf("任务不存在: %w", err)
 	}
 
-	// 启动时清除旧日志和步骤状态
-	if s.logSvc != nil {
-		s.logSvc.ClearLogs(taskID)
-	}
-	if s.tableStatusSvc != nil {
-		s.tableStatusSvc.ClearSteps(taskID)
-		s.tableStatusSvc.ClearTaskTables(taskID)
-	}
-
 	// 获取源 DSN
 	sourceDSN, err := s.buildDSN(task.SourceID)
 	if err != nil {
@@ -83,7 +75,9 @@ func (s *TaskControlService) Start(taskID string) error {
 	// 解析配置获取目标 ID（优先用 config.Targets，兼容旧数据用 task.TargetID）
 	var config TaskConfig
 	if task.Config != "" && task.Config != "{}" {
-		json.Unmarshal([]byte(task.Config), &config)
+		if err := json.Unmarshal([]byte(task.Config), &config); err != nil {
+			return err
+		}
 	}
 	targetIDs := config.GetTargetIDs()
 	if len(targetIDs) == 0 && task.TargetID != "" {
@@ -103,133 +97,95 @@ func (s *TaskControlService) Start(taskID string) error {
 		targets = append(targets, info)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	s.execMgr.Register(taskID, ctx, cancel)
-
-	// 更新运行状态
-	s.taskSvc.UpdateRunningState(taskID, true, "initialize")
-	s.taskSvc.UpdateStatus(taskID, "running")
-	s.eventBus.Publish("task.detail", map[string]interface{}{
-		"task_id":      taskID,
-		"is_running":   true,
-		"current_step": "initialize",
-	})
-
-	// 异步执行同步
+	ctx, err := s.execMgr.Register(taskID)
+	if err != nil {
+		return err
+	}
+	if err := s.state(taskID, "running", "initialize", true); err != nil {
+		s.execMgr.Unregister(taskID)
+		return err
+	}
+	if config.SyncConfig.ErrorStrategy == "skip" {
+		s.syncStarter.publishLog(taskID, "warn", "跳过策略已开启，增量数据冲突会跳过整个事务")
+	}
+	s.syncStarter.progressMgr.RemoveProgress(taskID)
+	if s.tableStatusSvc != nil {
+		s.tableStatusSvc.ClearSteps(taskID)
+		s.tableStatusSvc.ClearTaskTables(taskID)
+	}
 	go func() {
+		var runErr error
 		defer func() {
 			if r := recover(); r != nil {
-				log.Printf("[TaskControl] task %s panic: %v", taskID, r)
+				runErr = fmt.Errorf("任务异常: %v", r)
 			}
+			// Serialize terminal transitions with pause/resume.
+			gate := ctx.Value(gateKey{}).(*pauseGate)
+			gate.mu.Lock()
+			defer gate.mu.Unlock()
+			defer s.execMgr.Unregister(taskID)
+			status, step := "completed", "completed"
+			if ctx.Err() != nil {
+				status, step = "idle", ""
+			} else if runErr != nil {
+				status, step = "failed", ""
+				s.syncStarter.publishLog(taskID, "error", runErr.Error())
+			}
+			if err := s.state(taskID, status, step, false); err != nil {
+				log.Printf("任务 %s 更新状态失败: %v", taskID, err)
+			}
+			s.syncStarter.progressMgr.setStatus(taskID, status)
 		}()
-		defer s.execMgr.Unregister(taskID)
-
-		var syncErr error
 		switch task.SyncMode {
 		case "full":
-			syncErr = s.syncStarter.StartFullSync(ctx, taskID, sourceDSN, targets)
-		case "incremental":
-			syncErr = s.startIncremental(ctx, task, taskID, sourceDSN, targets)
-		default:
-			syncErr = fmt.Errorf("不支持的同步模式: %s", task.SyncMode)
-		}
-
-		// 检查是否被手动停止
-		s.stoppedMu.Lock()
-		wasStopped := s.stopped[taskID]
-		if wasStopped {
-			delete(s.stopped, taskID) // 清理
-		}
-		s.stoppedMu.Unlock()
-
-		if wasStopped {
-			return // Stop 已处理状态更新
-		}
-
-		// 更新最终状态
-		var finalStatus string
-		if syncErr != nil {
-			if ctx.Err() != nil {
-				s.taskSvc.UpdateRunningState(taskID, false, "")
-				s.taskSvc.UpdateStatus(taskID, "idle")
-				finalStatus = "idle"
-			} else {
-				s.taskSvc.UpdateRunningState(taskID, false, "")
-				s.taskSvc.UpdateStatus(taskID, "failed")
-				finalStatus = "failed"
+			if runErr = s.db.WithContext(ctx).Model(task).Updates(map[string]any{"checkpoint_plan": "", "full_sync_completed": false}).Error; runErr == nil {
+				runErr = s.syncStarter.StartFullSync(ctx, taskID, sourceDSN, targets)
 			}
-		} else {
-			s.taskSvc.UpdateRunningState(taskID, false, "completed")
-			s.taskSvc.UpdateStatus(taskID, "completed")
-			finalStatus = "completed"
+		case "incremental", "full_incremental":
+			runErr = s.startIncremental(ctx, task, taskID, sourceDSN, targets)
+		default:
+			runErr = fmt.Errorf("不支持的同步模式: %s", task.SyncMode)
 		}
-
-		s.eventBus.Publish("task.detail", map[string]interface{}{
-			"task_id":    taskID,
-			"is_running": false,
-			"status":     finalStatus,
-		})
 	}()
-
 	return nil
 }
-
-// Stop 停止任务
-func (s *TaskControlService) Stop(taskID string) error {
-	// 标记为手动停止（防止 goroutine defer 覆盖状态）
-	s.stoppedMu.Lock()
-	if s.stopped == nil {
-		s.stopped = make(map[string]bool)
+func (s *TaskControlService) state(id, status, step string, active bool) error {
+	fields := map[string]any{"is_running": active, "status": status, "current_step": step}
+	if err := s.db.Model(&models.SyncTask{}).Where("id = ?", id).Updates(fields).Error; err != nil {
+		return err
 	}
-	s.stopped[taskID] = true
-	s.stoppedMu.Unlock()
-
-	// 尝试取消运行中的任务
-	s.execMgr.Cancel(taskID)
-
-	// 强制重置 DB 状态
-	s.taskSvc.UpdateRunningState(taskID, false, "")
-	s.taskSvc.UpdateStatus(taskID, "idle")
-
-	s.eventBus.Publish("task.detail", map[string]interface{}{
-		"task_id":    taskID,
-		"is_running": false,
-		"status":     "idle",
+	fields["task_id"] = id
+	s.eventBus.Publish("task.detail", fields)
+	return nil
+}
+func (s *TaskControlService) Stop(id string) error {
+	if !s.execMgr.Cancel(id) {
+		return fmt.Errorf("任务未运行")
+	}
+	return nil
+}
+func (s *TaskControlService) changePause(id string, pause bool) error {
+	task, err := s.taskSvc.GetByID(id)
+	if err != nil {
+		return err
+	}
+	if task.SyncMode != "full" {
+		return fmt.Errorf("仅全量任务支持暂停")
+	}
+	status, step := "running", "sync_data"
+	if pause {
+		status, step = "paused", "paused"
+	}
+	return s.execMgr.setPause(id, pause, func() error {
+		if err := s.state(id, status, step, true); err != nil {
+			return err
+		}
+		s.syncStarter.progressMgr.setStatus(id, status)
+		return nil
 	})
-	return nil
 }
-
-// Pause 暂停任务（仅全量模式支持）
-func (s *TaskControlService) Pause(taskID string) error {
-	task, err := s.taskSvc.GetByID(taskID)
-	if err != nil {
-		return err
-	}
-	if task.SyncMode != "full" {
-		return fmt.Errorf("增量同步不支持暂停")
-	}
-	// 暂停 = 取消当前 context
-	s.execMgr.Cancel(taskID)
-	s.taskSvc.UpdateRunningState(taskID, false, "paused")
-	s.taskSvc.UpdateStatus(taskID, "paused")
-	return nil
-}
-
-// Resume 恢复任务（重新开始全量同步）
-func (s *TaskControlService) Resume(taskID string) error {
-	task, err := s.taskSvc.GetByID(taskID)
-	if err != nil {
-		return err
-	}
-	if task.SyncMode != "full" {
-		return fmt.Errorf("增量同步不支持恢复")
-	}
-	if task.Status != "paused" {
-		return fmt.Errorf("任务不在暂停状态")
-	}
-	// 恢复 = 重新启动
-	return s.Start(taskID)
-}
+func (s *TaskControlService) Pause(id string) error  { return s.changePause(id, true) }
+func (s *TaskControlService) Resume(id string) error { return s.changePause(id, false) }
 
 // GetProgress 获取任务进度
 func (s *TaskControlService) GetProgress(taskID string) *TaskProgress {
@@ -270,6 +226,7 @@ func (s *TaskControlService) buildDSN(dsID string) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		ds.Username = cred.Username
 		decrypted, err := s.credSvc.DecryptPassword(cred)
 		if err != nil {
 			return "", err
@@ -283,7 +240,7 @@ func (s *TaskControlService) buildDSN(dsID string) (string, error) {
 		password = decrypted
 	}
 
-	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=True&loc=Local",
+	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=True&loc=Local&timeout=10s",
 		ds.Username, password, ds.Host, ds.Port, ds.DatabaseName), nil
 }
 
@@ -300,6 +257,7 @@ func (s *TaskControlService) buildTargetInfo(dsID string) (TargetInfo, error) {
 		if err != nil {
 			return TargetInfo{}, err
 		}
+		ds.Username = cred.Username
 		decrypted, err := s.credSvc.DecryptPassword(cred)
 		if err != nil {
 			return TargetInfo{}, err
@@ -313,7 +271,7 @@ func (s *TaskControlService) buildTargetInfo(dsID string) (TargetInfo, error) {
 		password = decrypted
 	}
 
-	dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=True&loc=Local",
+	dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=True&loc=Local&timeout=10s",
 		ds.Username, password, ds.Host, ds.Port, ds.DatabaseName)
 
 	return TargetInfo{

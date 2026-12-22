@@ -212,22 +212,22 @@ func Logger() gin.HandlerFunc {
 
 // LogInfo 信息日志
 func LogInfo(format string, args ...interface{}) {
-	log.Printf("[INFO] "+format, args...)
+	_ = log.Output(3, fmt.Sprintf("[INFO] "+format, args...))
 }
 
 // LogWarn 警告日志
 func LogWarn(format string, args ...interface{}) {
-	log.Printf("[WARN] "+format, args...)
+	_ = log.Output(3, fmt.Sprintf("[WARN] "+format, args...))
 }
 
 // LogError 错误日志
 func LogError(format string, args ...interface{}) {
-	log.Printf("[ERROR] "+format, args...)
+	_ = log.Output(3, fmt.Sprintf("[ERROR] "+format, args...))
 }
 
 // LogDebug 调试日志
 func LogDebug(format string, args ...interface{}) {
 	if logConfig != nil && logConfig.Level == "debug" {
-		log.Printf("[DEBUG] "+format, args...)
+		_ = log.Output(3, fmt.Sprintf("[DEBUG] "+format, args...))
 	}
 }

@@ -115,3 +115,19 @@ func (api *TaskControlAPI) GetStepStatus(c *gin.Context) {
 	}
 	common.Success(c, status)
 }
+
+func (api *TaskControlAPI) LiveStatuses(c *gin.Context) {
+	common.Success(c, api.service.LiveStatuses())
+}
+func (api *TaskControlAPI) OnlineChange(c *gin.Context) {
+	var req services.UpdateTaskRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.BadRequest(c, err.Error())
+		return
+	}
+	if err := api.service.OnlineChange(c.Param("id"), &req, c.Query("preview") == "true"); err != nil {
+		common.BadRequest(c, err.Error())
+		return
+	}
+	common.Success(c, gin.H{"accepted": c.Query("preview") != "true"})
+}
