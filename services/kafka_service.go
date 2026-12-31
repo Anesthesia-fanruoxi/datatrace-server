@@ -253,7 +253,6 @@ func (k *KafkaService) NewConsumer(topic string, offset int64) (*kgo.Client, err
 		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{
 			topic: {0: kgo.NewOffset().At(offset)},
 		}),
-		kgo.DisableAutoCommit(),
 		kgo.FetchMaxBytes(50<<20),
 		kgo.DialTimeout(3*time.Second),
 	)
