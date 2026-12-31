@@ -41,6 +41,7 @@ func (s *replicaTarget) kafkaTopic() string {
 
 // consumeKafka 以 Kafka 为增量消息缓冲运行：采集端写 topic，消费端从 topic 应用到目标库。
 func (s *replicaTarget) consumeKafka(ctx context.Context) error {
+	parent := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	ks := s.run.svc.kafka
@@ -57,8 +58,11 @@ func (s *replicaTarget) consumeKafka(ctx context.Context) error {
 	first := <-errCh
 	cancel()
 	<-errCh
-	if first != nil && ctx.Err() != nil {
-		return ctx.Err()
+	if parent.Err() != nil {
+		return parent.Err()
+	}
+	if first == nil {
+		return fmt.Errorf("增量 Kafka 通道意外结束")
 	}
 	return first
 }
