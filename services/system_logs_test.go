@@ -30,7 +30,7 @@ func TestVictoriaLogsIntegration(t *testing.T) {
 		}
 		for _, row := range rows {
 			if row.Task == id {
-				if row.Level != "warn" || row.Service != "datatrace" || row.Message == "" || strings.Contains(row.Message, "private row") {
+				if row.Level != "warn" || row.Service != "datatrace" || row.Message != "private row" {
 					t.Fatalf("unexpected entry %+v", row)
 				}
 				matches, err := s.Search(ctx, LogFilter{Task: id, Kind: "task", Query: "demo.items", Source: "source-test", Target: "target-test", Database: "demo", Table: "items"})
@@ -55,8 +55,8 @@ func TestSystemLogsBounded(t *testing.T) {
 	s := &SystemLogs{queue: make(chan SystemLog, 1)}
 	s.TaskEvent("id", "error", "sensitive row content")
 	s.TaskEvent("id", "warn", "retry")
-	if s.dropped.Load() != 1 || strings.Contains((<-s.queue).Message, "sensitive") {
-		t.Fatal("expected bounded queue with sanitized messages")
+	if s.dropped.Load() != 1 || (<-s.queue).Message != "sensitive row content" {
+		t.Fatal("expected bounded queue with original messages")
 	}
 }
 func TestSystemLogsFailure(t *testing.T) {
@@ -76,7 +76,7 @@ func TestSystemLogsFailure(t *testing.T) {
 	s.TaskEvent("task", "error", "sensitive value")
 	select {
 	case raw := <-received:
-		if !strings.Contains(raw, "task_id") || strings.Contains(raw, "sensitive") {
+		if !strings.Contains(raw, "task_id") || !strings.Contains(raw, "sensitive value") {
 			t.Fatal("unexpected payload")
 		}
 	case <-time.After(4 * time.Second):
@@ -109,14 +109,16 @@ func TestLogShutdownRetry(t *testing.T) {
 		t.Fatal("drain or retry failed")
 	}
 	a, b := <-calls, <-calls
-	if a != b || strings.Contains(a, "private row") {
-		t.Fatal("unsafe or changed retry payload")
+	if a != b || !strings.Contains(a, "private row") {
+		t.Fatal("changed retry payload or raw message missing")
 	}
 }
-func TestLogRedaction(t *testing.T) {
+func TestLogRawMessage(t *testing.T) {
 	for _, msg := range []string{"user:private@tcp(localhost:3306)/db", "SELECT private FROM tbl", "password=private", "Error 1062 (23000): Duplicate entry 'private'", "失败: private", "token=private"} {
-		if strings.Contains(safeMessage(msg), "private") {
-			t.Fatal("raw content exposed")
+		s := &SystemLogs{queue: make(chan SystemLog, 1)}
+		s.TaskEvent("id", "error", msg)
+		if got := (<-s.queue).Message; got != msg {
+			t.Fatalf("message changed: %q -> %q", msg, got)
 		}
 	}
 }

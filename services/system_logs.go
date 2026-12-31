@@ -9,7 +9,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -89,24 +88,6 @@ func (s *SystemLogs) Unbind(id string) {
 	}
 }
 
-var unsafeText = regexp.MustCompile(`(?i)password|passwd|pwd[=:]|authorization|bearer |token[=:]|secret|@tcp|://|encryption_key|private.key|\b(select|insert|update|delete|alter|create|drop|truncate|replace)\s|[\r\n]`)
-var mysqlCode = regexp.MustCompile(`Error [0-9]{3,5} (?:\([0-9A-Z]+\))?`)
-
-func safeMessage(msg string) string {
-	if code := mysqlCode.FindString(msg); code != "" {
-		return "MySQL " + code + "（已隐藏数据库原始错误）"
-	}
-	if unsafeText.MatchString(msg) || strings.Contains(msg, "panic ") {
-		return "已隐藏可能包含敏感信息的日志内容"
-	}
-	for _, sep := range []string{"失败:", "失败：", "panic:", "err=", "error=", " row=", "args=", "values="} {
-		if prefix, _, ok := strings.Cut(msg, sep); ok {
-			return prefix + " · 已隐藏错误参数"
-		}
-	}
-	r := []rune(msg)
-	return string(r[:min(1024, len(r))])
-}
 func levelOf(msg string) string {
 	switch {
 	case strings.Contains(msg, "❌"), strings.Contains(msg, "失败:"), strings.Contains(msg, "失败："), strings.HasSuffix(msg, "失败"), strings.Contains(msg, "[ERROR]"), strings.Contains(msg, "panic"), strings.Contains(msg, "异常"), strings.Contains(msg, "ERROR "):
@@ -123,27 +104,12 @@ func (s *SystemLogs) TaskEvent(id, category, message string) SystemLog {
 	if category == "warn" || category == "error" {
 		level = category
 	}
-	msg := safeMessage(message)
-	if category == "error" || category == "warn" {
-		msg = "任务告警（已隐藏原始参数）"
-		if category == "error" {
-			msg = "任务执行失败"
-		}
-		for _, reason := range []string{"跳过整个事务", "从已提交事务重试", "在线调整失败", "无有效断点", "无法续传", "增量断点元数据不完整", "目标表", "旧断点不适用", "全量快照已中断", "跳过策略已开启", "context deadline exceeded", "connection refused", "Access denied", "binlog_format", "配置解析失败", "未配置目标数据源", "追加模式中断"} {
-			if strings.Contains(message, reason) {
-				msg += " · " + reason
-				break
-			}
-		}
-		if code := mysqlCode.FindString(message); code != "" {
-			msg += " · " + code
-		}
-	}
+	// 日志不做脱敏：保留原始错误文本（MySQL 错误码、表名、原因），便于排查
 	target := ""
 	if parts := strings.Fields(message); len(parts) > 2 && parts[0] == "目标" && len(parts[1]) == 36 {
 		target = parts[1]
 	}
-	return s.Emit(SystemLog{Task: id, Target: target, Kind: "task", Category: category, Level: level, Message: msg})
+	return s.Emit(SystemLog{Task: id, Target: target, Kind: "task", Category: category, Level: level, Message: message})
 }
 
 func (s *SystemLogs) TableEvent(id, key, status string) {
@@ -194,7 +160,6 @@ func (w systemWriter) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 
-	msg = safeMessage(msg)
 	if w.console {
 		fmt.Fprintln(os.Stderr, time.Now().Format(time.DateTime), level, msg)
 	}
