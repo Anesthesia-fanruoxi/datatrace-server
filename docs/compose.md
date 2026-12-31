@@ -21,7 +21,7 @@ docker compose ps
 
 ## 安全边界
 
-- 只有 app 发布端口。MySQL 与 VictoriaLogs 仅连接内部网络。app 还需主动访问业务源库和目标库。容器内 localhost 指向容器自身。
+- 只有 app 发布端口。MySQL 与 VictoriaLogs 仅连接内部网络；Kafka 为可选增量通道，需要另行部署 broker 并在 `config.yaml` 配置 `kafka.brokers`（未配置或不可用时直连 Binlog）。app 还需主动访问业务源库和目标库。容器内 localhost 指向容器自身。
 - 当前管理端没有完整的登录与权限控制。远程使用前请接入带身份认证和 TLS 的网关，并覆盖 API 与 SSE。不要直接将管理端绑定至公网。
 - 首次启动的 init 容器离线生成管理库密码及凭据加密密钥。备份时一致保存 metadata97、settings、db-secret 三个卷，保护其读取权限。只恢复数据库可能导致无法解密历史凭据。正常停止使用 docker compose down，保留卷。不要在升级时删除卷。
 - 应用不再创建本地日志文件或挂载 logs 卷。旧卷和文件不删除，也不自动导入。控制台由 logging.console 控制，未配置日志服务时保留控制台。Docker 自身可能保留标准输出。VictoriaLogs 通过 DATATRACE_VLOGS 或 config.yaml 中的 vlogs 配置，环境变量优先。仅允许可信客户端访问日志接口。

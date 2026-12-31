@@ -60,6 +60,10 @@ func SetupRouter(application *app.AppContainer) *gin.Engine {
 	overviewAPI := api.NewOverviewAPI(application.OverviewSvc)
 	v1.GET("/overview", overviewAPI.GetOverview)
 
+	// 写入操作统计（VictoriaMetrics 驱动 BI 面板）
+	metricsAPI := api.NewMetricsAPI(application.WriteMetricsSvc)
+	v1.GET("/metrics/write-stats", metricsAPI.GetWriteStats)
+
 	// 凭据管理
 	credentialAPI := api.NewCredentialAPI(application.CredentialSvc)
 	credentials := v1.Group("/credentials")

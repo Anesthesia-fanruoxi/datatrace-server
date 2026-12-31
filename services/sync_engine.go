@@ -17,6 +17,12 @@ type SyncEngine struct {
 	staging     *liveJob
 	progressMgr *TaskProgressManager
 	eventBus    *EventBus
+	metrics     *SyncMetrics
+}
+
+// SetMetrics 配置同步量统计器（可选）。
+func (e *SyncEngine) SetMetrics(metrics *SyncMetrics) {
+	e.metrics = metrics
 }
 
 // NewSyncEngine 创建同步引擎
@@ -181,8 +187,12 @@ func (e *SyncEngine) SyncTableForTarget(ctx context.Context, reader *MySQLReader
 			perf.update(func(d *SyncPerformance) {
 				d.CommitMS += ms(start)
 				if err == nil {
-					d.Committed += result.SyncedRows - committed
+					delta := result.SyncedRows - committed
+					d.Committed += delta
 					committed = result.SyncedRows
+					if delta > 0 && e.metrics != nil {
+						e.metrics.AddRows(delta)
+					}
 				}
 			})
 			return err

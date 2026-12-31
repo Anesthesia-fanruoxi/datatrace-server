@@ -9,7 +9,7 @@ DataTrace 是一个基于 Go + Gin 的 MySQL 数据同步平台，支持全量�
 本地开发使用 Go 1.25、管理 MySQL 和独立 Vue 开发服务。按 [开发中间件](docs/middleware-dev.md) 配置本地 config.yaml，保留已有加密密钥，运行 `go run .`。VictoriaLogs 提供历史日志；Kafka 为可选增量消息存储（不可用时自动降级直连 Binlog）。
 
 - [运行架构与上线检查](docs/architecture/运行架构.md) · [断点恢复和在线调整](docs/incremental-operations.md)
-- [Kafka 选型方案（未接入）](docs/architecture/Kafka.md) · [文档索引](docs/README.md)
+- [Kafka 增量缓冲（可选，已接入）](docs/architecture/Kafka.md) · [问题排查与 vlog 工具](docs/问题排查指南.md) · [文档索引](docs/README.md)
 
 ## 📡 API 接口
 
@@ -21,7 +21,7 @@ GET    /:id       # 详情
 POST   /          # 创建
 PUT    /:id       # 更新
 DELETE /:id       # 删除
-POST   /:id/test  # 连通性测试
+POST   /:id/test  # 连通性测试（默认测试所有引用该凭据的数据源，可传 host/port 临时覆盖）
 ```
 
 ### 数据源管理 `/api/v1/datasources`
@@ -38,9 +38,11 @@ GET    /:id/databases             # 查询库列表
 GET    /:id/tables                # 查询表列表
 GET    /:id/database-tables       # 查询所有库表
 GET    /:id/tables/:database/:table/columns  # 查询表字段
-GET    /health                    # 健康检查列表
-POST   /:id/health                # 健康检查
+GET    /health                    # 健康检查列表（healthy/unhealthy/unknown）
+POST   /:id/health                # 立即健康检查
 ```
+
+数据源支持 `role`（`source` / `target` / `both`）；未显式设置的存量数据源会按任务引用推断角色。
 
 ### 任务管理 `/api/v1/tasks`
 
@@ -72,8 +74,10 @@ GET    /:id/step-status   # 步骤状态
 |---|---|
 | `/health` | HTTP 存活检查 |
 | `/api/v1/sse` | 事件流，支持 topics、task_id |
-| `/api/v1/system/middleware` | 管理库、缓存、数据源、增量分组和日志状态 |
+| `/api/v1/system/middleware` | 管理库、VictoriaLogs、数据源、Kafka、增量分组和日志状态 |
+| `/api/v1/system/kafka` | Kafka 状态、flows 位点/积压与最近消息（每 2 秒刷新） |
 | `/api/v1/system/logs` | 按 task_id、source_id、target_id、database、table_name、kind、level、q 过滤，from 和 to 为毫秒时间戳，limit 指定条数 |
+| `/api/v1/metrics/write-stats` | 通过 VictoriaMetrics 查询写入操作 BI 统计（INSERT/UPDATE/DELETE 累计、近 1 分钟速率、分表明细） |
 
 路由见 [router.go](routers/router.go) 和 [system.go](routers/system.go)。历史日志按 VictoriaLogs 保留策略过期。
 

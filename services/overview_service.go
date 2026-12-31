@@ -2,15 +2,23 @@ package services
 
 import (
 	"sort"
+	"time"
 
 	"datatrace/models"
 )
 
 // OverviewStats 概览页顶部统计
 type OverviewStats struct {
-	RunningTasks     int `json:"running_tasks"`
-	TotalTasks       int `json:"total_tasks"`
-	TotalDatasources int `json:"total_datasources"`
+	RunningTasks         int   `json:"running_tasks"`
+	TotalTasks           int   `json:"total_tasks"`
+	TotalDatasources     int   `json:"total_datasources"`
+	HealthyDatasources   int   `json:"healthy_datasources"`
+	UnhealthyDatasources int   `json:"unhealthy_datasources"`
+	UnknownDatasources   int   `json:"unknown_datasources"`
+	FailedTasks          int   `json:"failed_tasks"`
+	TodaySyncRows        int64 `json:"today_sync_rows"`
+	YesterdaySyncRows    int64 `json:"yesterday_sync_rows"`
+	SystemAlerts         int   `json:"system_alerts"`
 }
 
 // DatasourceHealth 数据源健康条目
@@ -38,10 +46,13 @@ type TaskSummary struct {
 
 // OverviewData 概览页聚合数据（一次请求返回全部内容）
 type OverviewData struct {
-	Stats       OverviewStats      `json:"stats"`
-	Datasources []DatasourceHealth `json:"datasources"`
-	StatusDist  []StatusCount      `json:"status_dist"`
-	RecentTasks []TaskSummary      `json:"recent_tasks"`
+	Stats           OverviewStats       `json:"stats"`
+	Datasources     []DatasourceHealth  `json:"datasources"`
+	StatusDist      []StatusCount       `json:"status_dist"`
+	RecentTasks     []TaskSummary       `json:"recent_tasks"`
+	SyncVolume      []SyncVolumePoint   `json:"sync_volume"`
+	SyncPeakPerMin  int64               `json:"sync_peak_per_min"`
+	GeneratedAt     string              `json:"generated_at"`
 }
 
 // OverviewService 概览聚合服务：所有数据获取、计算、处理都在后端完成
@@ -49,11 +60,16 @@ type OverviewService struct {
 	taskSvc   *TaskService
 	dsSvc     *DataSourceService
 	healthSvc *HealthCheckService
+	metrics   *SyncMetrics
 }
 
 // NewOverviewService 创建概览聚合服务
-func NewOverviewService(taskSvc *TaskService, dsSvc *DataSourceService, healthSvc *HealthCheckService) *OverviewService {
-	return &OverviewService{taskSvc: taskSvc, dsSvc: dsSvc, healthSvc: healthSvc}
+func NewOverviewService(taskSvc *TaskService, dsSvc *DataSourceService, healthSvc *HealthCheckService, metrics ...*SyncMetrics) *OverviewService {
+	svc := &OverviewService{taskSvc: taskSvc, dsSvc: dsSvc, healthSvc: healthSvc}
+	if len(metrics) > 0 {
+		svc.metrics = metrics[0]
+	}
+	return svc
 }
 
 // statusOrder 状态分布的展示顺序
@@ -64,14 +80,29 @@ const recentTaskLimit = 8
 
 // GetOverview 一次性聚合概览页所需的全部数据
 func (s *OverviewService) GetOverview() *OverviewData {
+	now := time.Now()
 	data := &OverviewData{
 		Datasources: []DatasourceHealth{},
 		StatusDist:  []StatusCount{},
 		RecentTasks: []TaskSummary{},
+		SyncVolume:  make([]SyncVolumePoint, 0, 24),
+		GeneratedAt: now.Format("2006-01-02 15:04:05"),
 	}
 
 	s.fillTasks(data)
 	s.fillDatasources(data)
+
+	if s.metrics != nil {
+		today, yesterday, volume, peak := s.metrics.Snapshot(now)
+		data.Stats.TodaySyncRows = today
+		data.Stats.YesterdaySyncRows = yesterday
+		data.SyncVolume = volume
+		data.SyncPeakPerMin = peak
+	} else {
+		_, _, volume, _ := (*SyncMetrics)(nil).Snapshot(now)
+		data.SyncVolume = volume
+	}
+	data.Stats.SystemAlerts = data.Stats.FailedTasks + data.Stats.UnhealthyDatasources
 
 	return data
 }
@@ -90,6 +121,9 @@ func (s *OverviewService) fillTasks(data *OverviewData) {
 	for _, t := range tasks {
 		if t.Status == "running" {
 			data.Stats.RunningTasks++
+		}
+		if t.Status == "failed" {
+			data.Stats.FailedTasks++
 		}
 		counts[t.Status]++
 	}
@@ -139,6 +173,14 @@ func (s *OverviewService) fillDatasources(data *OverviewData) {
 				lat := h.LatencyMs
 				item.LatencyMs = &lat
 			}
+		}
+		switch item.Status {
+		case "healthy":
+			data.Stats.HealthyDatasources++
+		case "unhealthy":
+			data.Stats.UnhealthyDatasources++
+		default:
+			data.Stats.UnknownDatasources++
 		}
 		data.Datasources = append(data.Datasources, item)
 	}

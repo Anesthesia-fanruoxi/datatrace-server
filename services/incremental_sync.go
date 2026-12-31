@@ -22,6 +22,12 @@ type IncrementalSync struct {
 	fullSync       *FullSyncStarter
 	tableStatusSvc *TaskTableStatusService
 	kafka          *KafkaService
+	metrics        *SyncMetrics
+}
+
+// SetMetrics 配置同步量统计器（可选）。
+func (s *IncrementalSync) SetMetrics(metrics *SyncMetrics) {
+	s.metrics = metrics
 }
 
 // NewIncrementalSync 创建增量同步总控。kafka 为可选增量消息存储，未配置/不可用时降级为直连 Binlog。

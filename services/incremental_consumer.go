@@ -56,6 +56,9 @@ func (s *replicaTarget) report(ctx context.Context, p mysql.Position, rows, byte
 	if skipped == nil {
 		st.EventsApplied += rows
 		st.BytesApplied += bytes
+		if run.svc.metrics != nil && rows > 0 {
+			run.svc.metrics.AddRows(rows)
+		}
 	} else {
 		st.EventsFailed += rows
 		st.BytesFailed += bytes

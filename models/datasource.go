@@ -9,6 +9,7 @@ type DataSource struct {
 	ID           string    `gorm:"primaryKey;size:36" json:"id"`
 	Name         string    `gorm:"size:100;not null;index" json:"name"`
 	Type         string    `gorm:"size:20;not null;index" json:"type"` // mysql/elasticsearch
+	Role         string    `gorm:"size:20;index" json:"role"`          // source/target/both
 	Host         string    `gorm:"size:255;not null" json:"host"`
 	Port         int       `gorm:"not null" json:"port"`
 	CredentialID *string   `gorm:"size:36;index" json:"credential_id"` // 凭据ID（可选）

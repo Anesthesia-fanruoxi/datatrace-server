@@ -38,10 +38,12 @@ type AppContainer struct {
 	TaskControlSvc  *services.TaskControlService
 	HealthCheckSvc  *services.HealthCheckService
 
-	SystemLogs     *services.SystemLogs
-	TableStatusSvc *services.TaskTableStatusService
-	OverviewSvc    *services.OverviewService
-	Kafka          *services.KafkaService
+	SystemLogs      *services.SystemLogs
+	TableStatusSvc  *services.TaskTableStatusService
+	OverviewSvc     *services.OverviewService
+	Kafka           *services.KafkaService
+	SyncMetrics     *services.SyncMetrics
+	WriteMetricsSvc *services.WriteMetricsService
 }
 
 // NewAppContainer 创建并初始化 AppContainer
@@ -106,15 +108,20 @@ func (app *AppContainer) initServices() {
 	// 表状态服务（进程内缓存存储）
 	app.TableStatusSvc = services.NewTaskTableStatusService(app.Cache, app.EventBus)
 
+	// 同步量统计（进程内，用于概览页今日同步量与近 24 小时趋势）
+	app.SyncMetrics = services.NewSyncMetrics()
+
 	// 同步引擎相关
 	app.ProgressMgr = services.NewTaskProgressManager(app.EventBus)
 	app.SyncEngine = services.NewSyncEngine(app.ProgressMgr, app.EventBus)
+	app.SyncEngine.SetMetrics(app.SyncMetrics)
 	app.FullSyncStarter = services.NewFullSyncStarter(app.DB, app.SyncEngine, app.ProgressMgr, app.EventBus, app.TableStatusSvc)
 	app.ExecMgr = services.NewTaskExecutionManager()
 
 	// 增量同步相关
 	app.IncrStatsSvc = services.NewIncrementalStatsService(app.Cache)
 	app.IncrSync = services.NewIncrementalSync(app.DB, app.EventBus, app.IncrStatsSvc, app.FullSyncStarter, app.TableStatusSvc, app.Kafka)
+	app.IncrSync.SetMetrics(app.SyncMetrics)
 
 	app.TaskControlSvc = services.NewTaskControlService(
 		app.DB, app.TaskSvc, app.CredentialSvc, app.DataSourceSvc,
@@ -124,8 +131,11 @@ func (app *AppContainer) initServices() {
 	// 健康检查服务
 	app.HealthCheckSvc = services.NewHealthCheckService(app.DB, app.DataSourceSvc, app.EventBus)
 
-	// 概览聚合服务（依赖 TaskSvc / DataSourceSvc / HealthCheckSvc）
-	app.OverviewSvc = services.NewOverviewService(app.TaskSvc, app.DataSourceSvc, app.HealthCheckSvc)
+	// 概览聚合服务（依赖 TaskSvc / DataSourceSvc / HealthCheckSvc / SyncMetrics）
+	app.OverviewSvc = services.NewOverviewService(app.TaskSvc, app.DataSourceSvc, app.HealthCheckSvc, app.SyncMetrics)
+
+	// 写入指标（VictoriaMetrics 采集 loadgen 的 INSERT/UPDATE/DELETE 统计）
+	app.WriteMetricsSvc = services.NewWriteMetricsService(app.Config.Metrics.VMURL)
 }
 
 // registerBridges 注册 EventBus → SSEHub 桥接

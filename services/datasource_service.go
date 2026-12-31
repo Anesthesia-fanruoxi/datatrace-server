@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"datatrace/models"
 	"datatrace/utils"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -28,6 +29,7 @@ func NewDataSourceService(db *gorm.DB, crypto *utils.CryptoService, credSvc *Cre
 type CreateDataSourceRequest struct {
 	Name         string  `json:"name" binding:"required"`
 	Type         string  `json:"type" binding:"required,oneof=mysql mysql8"`
+	Role         string  `json:"role" binding:"omitempty,oneof=source target both"`
 	Host         string  `json:"host" binding:"required"`
 	Port         int     `json:"port" binding:"required,min=1,max=65535"`
 	CredentialID *string `json:"credential_id"`
@@ -39,6 +41,7 @@ type CreateDataSourceRequest struct {
 // UpdateDataSourceRequest 更新数据源请求
 type UpdateDataSourceRequest struct {
 	Name         string  `json:"name"`
+	Role         string  `json:"role" binding:"omitempty,oneof=source target both"`
 	Host         string  `json:"host"`
 	Port         int     `json:"port"`
 	CredentialID *string `json:"credential_id"`
@@ -53,6 +56,7 @@ func (s *DataSourceService) Create(req *CreateDataSourceRequest) (*models.DataSo
 		ID:           uuid.New().String(),
 		Name:         req.Name,
 		Type:         req.Type,
+		Role:         req.Role,
 		Host:         req.Host,
 		Port:         req.Port,
 		DatabaseName: req.DatabaseName,
@@ -107,6 +111,7 @@ func (s *DataSourceService) List() ([]models.DataSource, error) {
 	for i := range datasources {
 		datasources[i].Password = "******"
 	}
+	s.applyInferredRoles(datasources)
 	return datasources, nil
 }
 
@@ -117,7 +122,9 @@ func (s *DataSourceService) GetByID(id string) (*models.DataSource, error) {
 		return nil, err
 	}
 	ds.Password = "******"
-	return &ds, nil
+	list := []models.DataSource{ds}
+	s.applyInferredRoles(list)
+	return &list[0], nil
 }
 
 // Update 更新数据源
@@ -130,6 +137,9 @@ func (s *DataSourceService) Update(id string, req *UpdateDataSourceRequest) (*mo
 	updates := map[string]interface{}{}
 	if req.Name != "" {
 		updates["name"] = req.Name
+	}
+	if req.Role != "" {
+		updates["role"] = req.Role
 	}
 	if req.Host != "" {
 		updates["host"] = req.Host
@@ -185,8 +195,70 @@ func (s *DataSourceService) Update(id string, req *UpdateDataSourceRequest) (*mo
 	// 重新加载以返回最新状态
 	if err := s.db.First(&ds, "id = ?", id).Error; err == nil {
 		ds.Password = "******"
+		list := []models.DataSource{ds}
+		s.applyInferredRoles(list)
+		return &list[0], nil
 	}
 	return &ds, nil
+}
+
+// applyInferredRoles 为未显式设置角色的存量数据源根据任务引用推断角色。
+func (s *DataSourceService) applyInferredRoles(datasources []models.DataSource) {
+	if len(datasources) == 0 {
+		return
+	}
+	var tasks []models.SyncTask
+	if err := s.db.Select("source_id", "target_id", "config").Find(&tasks).Error; err != nil {
+		return
+	}
+	sources := map[string]bool{}
+	targets := map[string]bool{}
+	for _, task := range tasks {
+		if task.SourceID != "" {
+			sources[task.SourceID] = true
+		}
+		if task.TargetID != "" {
+			targets[task.TargetID] = true
+		}
+		if task.Config == "" || task.Config == "{}" {
+			continue
+		}
+		var cfg struct {
+			TargetID  string   `json:"target_id"`
+			TargetIDs []string `json:"target_ids"`
+			Targets   []struct {
+				TargetID string `json:"target_id"`
+			} `json:"targets"`
+		}
+		if json.Unmarshal([]byte(task.Config), &cfg) != nil {
+			continue
+		}
+		if cfg.TargetID != "" {
+			targets[cfg.TargetID] = true
+		}
+		for _, id := range cfg.TargetIDs {
+			targets[id] = true
+		}
+		for _, target := range cfg.Targets {
+			if target.TargetID != "" {
+				targets[target.TargetID] = true
+			}
+		}
+	}
+	for i := range datasources {
+		if datasources[i].Role != "" {
+			continue
+		}
+		isSource, isTarget := sources[datasources[i].ID], targets[datasources[i].ID]
+		switch {
+		case isSource && isTarget:
+			datasources[i].Role = "both"
+		case isSource:
+			datasources[i].Role = "source"
+		case isTarget:
+			datasources[i].Role = "target"
+		}
+	}
 }
 
 // Delete 删除数据源（被任务引用时拒绝）

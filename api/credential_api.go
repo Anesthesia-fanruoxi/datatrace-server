@@ -81,8 +81,14 @@ func (api *CredentialAPI) Delete(c *gin.Context) {
 	common.Success(c, nil)
 }
 
-// TestConnection 测试凭据连接（通过数据源间接测试）
+// TestConnection 测试凭据连接（默认验证所有引用该凭据的数据源）
 func (api *CredentialAPI) TestConnection(c *gin.Context) {
-	// 凭据本身无法直接测试连接，需要通过数据源测试
-	common.Success(c, gin.H{"message": "请通过数据源测试连接功能验证凭据有效性"})
+	var opts services.CredentialTestOptions
+	_ = c.ShouldBindJSON(&opts) // 允许空请求体
+	result, err := api.service.TestConnection(c.Param("id"), opts)
+	if err != nil {
+		common.BadRequest(c, err.Error())
+		return
+	}
+	common.Success(c, result)
 }

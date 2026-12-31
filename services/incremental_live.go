@@ -451,6 +451,7 @@ func (l *liveTask) prepare(g *stagedGroup, target TargetInfo, m *ConsumerMapper,
 	progress.InitProgress(id, nil)
 	progress.InitTargetProgress(id, target.ID, target.Name, t.group().Tables)
 	copier := NewSyncEngine(progress, l.run.svc.eventBus)
+	copier.SetMetrics(l.run.svc.metrics)
 	copier.staging = j
 	for _, d := range delta {
 		table := d.Tables[0]

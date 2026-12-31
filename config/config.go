@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/spf13/viper"
 )
@@ -9,11 +10,17 @@ import (
 // Config 全局配置结构
 type Config struct {
 	VLogs    string         `mapstructure:"vlogs"`
+	Metrics  MetricsConfig  `mapstructure:"metrics"`
 	Kafka    KafkaConfig    `mapstructure:"kafka"`
 	Database DatabaseConfig `mapstructure:"database"`
 	Server   ServerConfig   `mapstructure:"server"`
 	Security SecurityConfig `mapstructure:"security"`
 	Logging  LoggingConfig  `mapstructure:"logging"`
+}
+
+// MetricsConfig 指标查询配置（VictoriaMetrics 用于 BI/写入统计）
+type MetricsConfig struct {
+	VMURL string `mapstructure:"vm_url"`
 }
 
 // KafkaConfig 可选增量消息存储配置（brokers 为空则降级为直连 Binlog）
@@ -64,6 +71,10 @@ func LoadConfig(configPath string) (*Config, error) {
 	var cfg Config
 	if err := viper.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("解析配置文件失败: %w", err)
+	}
+
+	if v := os.Getenv("DATATRACE_VM_URL"); v != "" {
+		cfg.Metrics.VMURL = v
 	}
 
 	if err := validateConfig(&cfg); err != nil {
