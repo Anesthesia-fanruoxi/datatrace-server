@@ -11,7 +11,8 @@
 | [前后端通讯](architecture/前后端通讯.md) | HTTP REST + SSE 通讯机制 |
 | [数据交换框架设计](architecture/数据交换框架设计.md) | 全量/增量同步流程 |
 | [数据库设计](architecture/数据库设计.md) | MySQL 表结构 + Redis 数据结构 |
-| [技术规范](architecture/技术规范.md) | Go 编码规范、架构约束、安全规范 |
+| [技术规范](architecture/技术规范.md) | 代码规范、架构约束、日志与安全约定（v3.0） |
+| [问题排查指南](问题排查指南.md) | VictoriaLogs 查询方法、排查步骤、本地改码→服务器调试闭环 |
 
 ---
 
