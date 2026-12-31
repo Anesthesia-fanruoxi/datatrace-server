@@ -35,7 +35,6 @@ type taskResponse struct {
 	IsRunning      bool            `json:"is_running"`
 	SyncMode       string          `json:"sync_mode"`
 	CurrentStep    string          `json:"current_step"`
-	QueueType      string          `json:"queue_type"`
 
 	IncrementalEnabled       bool   `json:"incremental_enabled"`
 	SnapshotBinlogFile       string `json:"snapshot_binlog_file"`
@@ -74,7 +73,6 @@ func toTaskResponse(task *models.SyncTask) taskResponse {
 		IsRunning:                task.IsRunning,
 		SyncMode:                 task.SyncMode,
 		CurrentStep:              task.CurrentStep,
-		QueueType:                task.QueueType,
 		IncrementalEnabled:       task.IncrementalEnabled,
 		SnapshotBinlogFile:       task.SnapshotBinlogFile,
 		SnapshotBinlogPos:        task.SnapshotBinlogPos,

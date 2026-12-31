@@ -9,11 +9,18 @@ import (
 // Config 全局配置结构
 type Config struct {
 	VLogs    string         `mapstructure:"vlogs"`
+	Kafka    KafkaConfig    `mapstructure:"kafka"`
 	Database DatabaseConfig `mapstructure:"database"`
 	Server   ServerConfig   `mapstructure:"server"`
 	Security SecurityConfig `mapstructure:"security"`
-	Redis    RedisConfig    `mapstructure:"redis"`
 	Logging  LoggingConfig  `mapstructure:"logging"`
+}
+
+// KafkaConfig 可选增量消息存储配置（brokers 为空则降级为直连 Binlog）
+type KafkaConfig struct {
+	Brokers      []string `mapstructure:"brokers"`
+	TopicPrefix  string   `mapstructure:"topic_prefix"`
+	RetentionHrs int      `mapstructure:"retention_hours"`
 }
 
 // LoggingConfig 日志配置
@@ -43,16 +50,6 @@ type ServerConfig struct {
 // SecurityConfig 安全配置
 type SecurityConfig struct {
 	EncryptionKey string `mapstructure:"encryption_key"`
-}
-
-// RedisConfig Redis配置
-type RedisConfig struct {
-	Enabled  bool   `mapstructure:"enabled"`
-	Host     string `mapstructure:"host"`
-	Port     int    `mapstructure:"port"`
-	Password string `mapstructure:"password"`
-	DB       int    `mapstructure:"db"`
-	PoolSize int    `mapstructure:"pool_size"`
 }
 
 // LoadConfig 加载配置文件，返回配置对象

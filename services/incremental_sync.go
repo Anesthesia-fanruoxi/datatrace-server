@@ -21,17 +21,22 @@ type IncrementalSync struct {
 	statsSvc       *IncrementalStatsService
 	fullSync       *FullSyncStarter
 	tableStatusSvc *TaskTableStatusService
+	kafka          *KafkaService
 }
 
-// NewIncrementalSync 创建增量同步总控
-func NewIncrementalSync(db *gorm.DB, eventBus *EventBus, statsSvc *IncrementalStatsService, fullSync *FullSyncStarter, tableStatusSvc *TaskTableStatusService) *IncrementalSync {
-	return &IncrementalSync{
+// NewIncrementalSync 创建增量同步总控。kafka 为可选增量消息存储，未配置/不可用时降级为直连 Binlog。
+func NewIncrementalSync(db *gorm.DB, eventBus *EventBus, statsSvc *IncrementalStatsService, fullSync *FullSyncStarter, tableStatusSvc *TaskTableStatusService, kafka ...*KafkaService) *IncrementalSync {
+	s := &IncrementalSync{
 		db:             db,
 		eventBus:       eventBus,
 		statsSvc:       statsSvc,
 		fullSync:       fullSync,
 		tableStatusSvc: tableStatusSvc,
 	}
+	if len(kafka) > 0 {
+		s.kafka = kafka[0]
+	}
+	return s
 }
 
 func (s *IncrementalSync) Start(ctx context.Context, id string, cfg *TaskConfig, dsn string, targets []TargetInfo) error {
@@ -121,9 +126,10 @@ func (s *IncrementalSync) Start(ctx context.Context, id string, cfg *TaskConfig,
 				if err = NewMySQLWriter(db).CreateDatabase(ctx, name); err != nil {
 					return err
 				}
-				if _, err = db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+t.table+checkpointSchema); err != nil {
-					return err
-				}
+			}
+			// 兼容旧断点表：补充 Kafka 消费位点列
+			if err = ensureCheckpoint(ctx, db, name, t.table); err != nil {
+				return err
 			}
 			var engine string
 			if err = db.QueryRowContext(ctx, "SELECT ENGINE FROM information_schema.tables WHERE TABLE_SCHEMA=? AND TABLE_NAME=?", name, checkpointTable).Scan(&engine); err != nil || engine != "InnoDB" {
@@ -152,7 +158,7 @@ func (s *IncrementalSync) Start(ctx context.Context, id string, cfg *TaskConfig,
 			if err != nil {
 				return err
 			}
-			if err = t.save(ctx, tx, snap.pos, snap.gtid); err != nil {
+			if err = t.saveBaseline(ctx, tx, snap.pos, snap.gtid); err != nil {
 				tx.Rollback()
 				return err
 			}
@@ -250,7 +256,31 @@ func planVersion(uuid string, cfg *TaskConfig, targets []TargetInfo, useGTID boo
 	return fmt.Sprintf("%x", sha256.Sum256(plan))
 }
 
-const checkpointSchema = " (task_id varchar(64),target_id varchar(64),plan char(64) NOT NULL,bin_file varchar(255) NOT NULL,bin_pos bigint unsigned NOT NULL,gtid longtext NOT NULL,PRIMARY KEY(task_id,target_id)) ENGINE=InnoDB"
+const checkpointSchema = " (task_id varchar(64),target_id varchar(64),plan char(64) NOT NULL,bin_file varchar(255) NOT NULL,bin_pos bigint unsigned NOT NULL,gtid longtext NOT NULL,kafka_offset bigint NOT NULL DEFAULT 0,PRIMARY KEY(task_id,target_id)) ENGINE=InnoDB"
+
+// ensureCheckpoint 创建断点表，并为旧版本表补齐 Kafka 消费位点列。
+func ensureCheckpoint(ctx context.Context, db *sql.DB, schema, table string) error {
+	if _, err := db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+table+checkpointSchema); err != nil {
+		return err
+	}
+	var n int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.columns WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME='kafka_offset'", schema, checkpointTable).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		if _, err := db.ExecContext(ctx, "ALTER TABLE "+table+" ADD COLUMN kafka_offset bigint NOT NULL DEFAULT 0"); err != nil {
+			// 并发升级时可能已被其他进程补齐
+			var code uint16
+			if me, ok := err.(*driver.MySQLError); ok {
+				code = me.Number
+			}
+			if code != 1060 {
+				return err
+			}
+		}
+	}
+	return nil
+}
 
 func (s *IncrementalSync) restoreProgress(id string, cfg *TaskConfig, targets []TargetInfo) {
 	pm := s.fullSync.progressMgr

@@ -17,7 +17,6 @@ func registerSystem(v1 *gin.RouterGroup, a *app.AppContainer) {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 4*time.Second)
 		defer cancel()
 		dbInfo := gin.H{"status": "unhealthy"}
-		cache := gin.H{"status": "disabled"}
 		sources := []gin.H{}
 		tasks := map[string]string{}
 		var failed int
@@ -51,23 +50,14 @@ func registerSystem(v1 *gin.RouterGroup, a *app.AppContainer) {
 				}
 			}
 		}
-		if a.Config.Redis.Enabled {
-			cache["status"] = "fallback"
-			if a.Redis != nil {
-				cache["status"] = "unhealthy"
-				probe, stop := context.WithTimeout(ctx, time.Second)
-				if a.Redis.Ping(probe).Err() == nil {
-					cache["status"] = "healthy"
-				}
-				stop()
-				stats := a.Redis.PoolStats()
-				cache["open"], cache["idle"], cache["timeouts"] = stats.TotalConns, stats.IdleConns, stats.Timeouts
-			}
-		}
 		var mem runtime.MemStats
 		runtime.ReadMemStats(&mem)
 		c.Header("Cache-Control", "no-store")
-		common.Success(c, gin.H{"sample": time.Now(), "uptime": int64(time.Since(started).Seconds()), "heap": mem.HeapAlloc, "goroutines": runtime.NumGoroutine(), "running": len(a.ExecMgr.GetRunningTasks()), "failed": failed, "mysql": dbInfo, "cache": cache, "logs": a.SystemLogs.Stats(ctx), "sources": sources, "groups": a.IncrSync.GroupStats(), "tasks": tasks})
+		common.Success(c, gin.H{"sample": time.Now(), "uptime": int64(time.Since(started).Seconds()), "heap": mem.HeapAlloc, "goroutines": runtime.NumGoroutine(), "running": len(a.ExecMgr.GetRunningTasks()), "failed": failed, "mysql": dbInfo, "logs": a.SystemLogs.Stats(ctx), "kafka": a.Kafka.Status(), "sources": sources, "groups": a.IncrSync.GroupStats(), "tasks": tasks})
+	})
+	v1.GET("/system/kafka", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		common.Success(c, a.Kafka.Flow(c.Request.Context()))
 	})
 	v1.GET("/system/logs", func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")

@@ -11,7 +11,6 @@ import (
 
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -21,7 +20,6 @@ type AppContainer struct {
 
 	// Infrastructure
 	DB       *gorm.DB
-	Redis    *redis.Client
 	Cache    services.CacheStore
 	EventBus *services.EventBus
 	SSEHub   *services.SSEHub
@@ -43,13 +41,14 @@ type AppContainer struct {
 	SystemLogs     *services.SystemLogs
 	TableStatusSvc *services.TaskTableStatusService
 	OverviewSvc    *services.OverviewService
+	Kafka          *services.KafkaService
 }
 
 // NewAppContainer 创建并初始化 AppContainer
-func NewAppContainer(cfg *config.Config, db *gorm.DB, redisClient *redis.Client, logs *services.SystemLogs) (*AppContainer, error) {
+func NewAppContainer(cfg *config.Config, db *gorm.DB, logs *services.SystemLogs) (*AppContainer, error) {
 
-	// 1. 创建 CacheStore（Redis 或 Memory 降级）
-	cache := services.NewCacheStore(&cfg.Redis, redisClient)
+	// 1. 创建进程内缓存（CacheStore 抽象保留，便于后续扩展）
+	cache := services.NewCacheStore()
 
 	// 2. 创建 EventBus
 	eventBus := services.NewEventBus()
@@ -60,11 +59,14 @@ func NewAppContainer(cfg *config.Config, db *gorm.DB, redisClient *redis.Client,
 	// 4. 创建 CryptoService
 	crypto := utils.NewCryptoService([]byte(cfg.Security.EncryptionKey))
 
+	// Kafka 为可选增量消息存储：未配置或不可用时自动降级为直连 Binlog
+	kafkaSvc := services.NewKafkaService(cfg.Kafka)
+
 	app := &AppContainer{
 		Config: cfg, SystemLogs: logs,
 		DB:       db,
-		Redis:    redisClient,
 		Cache:    cache,
+		Kafka:    kafkaSvc,
 		EventBus: eventBus,
 		SSEHub:   sseHub,
 		Crypto:   crypto,
@@ -91,6 +93,7 @@ func (app *AppContainer) migrateDB() error {
 		&models.DataSource{},
 		&models.SyncTask{},
 		&models.TaskTargetSource{},
+		&models.CdcProducerState{},
 	)
 }
 
@@ -100,7 +103,7 @@ func (app *AppContainer) initServices() {
 	app.DataSourceSvc = services.NewDataSourceService(app.DB, app.Crypto, app.CredentialSvc)
 	app.TaskSvc = services.NewTaskService(app.DB)
 
-	// 表状态服务（Redis Hash 存储）
+	// 表状态服务（进程内缓存存储）
 	app.TableStatusSvc = services.NewTaskTableStatusService(app.Cache, app.EventBus)
 
 	// 同步引擎相关
@@ -111,7 +114,7 @@ func (app *AppContainer) initServices() {
 
 	// 增量同步相关
 	app.IncrStatsSvc = services.NewIncrementalStatsService(app.Cache)
-	app.IncrSync = services.NewIncrementalSync(app.DB, app.EventBus, app.IncrStatsSvc, app.FullSyncStarter, app.TableStatusSvc)
+	app.IncrSync = services.NewIncrementalSync(app.DB, app.EventBus, app.IncrStatsSvc, app.FullSyncStarter, app.TableStatusSvc, app.Kafka)
 
 	app.TaskControlSvc = services.NewTaskControlService(
 		app.DB, app.TaskSvc, app.CredentialSvc, app.DataSourceSvc,
@@ -251,6 +254,10 @@ func (app *AppContainer) enrichTaskDetail(taskID string, m map[string]interface{
 
 // Start 启动应用
 func (app *AppContainer) Start() error {
+	// 启动 Kafka 可用性探测（可选插件，不可用时增量自动降级直连）
+	if app.Kafka != nil {
+		app.Kafka.Start()
+	}
 	// 启动健康检查（30 秒间隔）
 	if app.HealthCheckSvc != nil {
 		app.HealthCheckSvc.Start(30 * time.Second)
@@ -285,11 +292,9 @@ func (app *AppContainer) Shutdown() error {
 		log.Printf("关闭 CacheStore 失败: %v", err)
 	}
 
-	// 关闭 Redis
-	if app.Redis != nil {
-		if err := app.Redis.Close(); err != nil {
-			log.Printf("关闭 Redis 失败: %v", err)
-		}
+	// 关闭 Kafka
+	if app.Kafka != nil {
+		app.Kafka.Close()
 	}
 
 	// 关闭 MySQL

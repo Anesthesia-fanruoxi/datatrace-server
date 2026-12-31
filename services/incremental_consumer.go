@@ -87,6 +87,12 @@ func (s *replicaTarget) save(ctx context.Context, tx *sql.Tx, p mysql.Position, 
 	_, err := tx.ExecContext(ctx, "INSERT INTO "+s.table+" (task_id,target_id,plan,bin_file,bin_pos,gtid) VALUES (?,?,?,?,?,?) ON DUPLICATE KEY UPDATE plan=VALUES(plan),bin_file=VALUES(bin_file),bin_pos=VALUES(bin_pos),gtid=VALUES(gtid)", s.task, s.checkpointID, s.version, p.Name, p.Pos, g)
 	return err
 }
+
+// saveBaseline 写入新基线断点，并把 Kafka 消费位点复位（切换新 topic 时从头消费）。
+func (s *replicaTarget) saveBaseline(ctx context.Context, tx *sql.Tx, p mysql.Position, g string) error {
+	_, err := tx.ExecContext(ctx, "INSERT INTO "+s.table+" (task_id,target_id,plan,bin_file,bin_pos,gtid,kafka_offset) VALUES (?,?,?,?,?,?,0) ON DUPLICATE KEY UPDATE plan=VALUES(plan),bin_file=VALUES(bin_file),bin_pos=VALUES(bin_pos),gtid=VALUES(gtid),kafka_offset=0", s.task, s.checkpointID, s.version, p.Name, p.Pos, g)
+	return err
+}
 func (s *replicaTarget) load(ctx context.Context) (mysql.Position, string, error) {
 	var p mysql.Position
 	var g, version string
@@ -134,7 +140,20 @@ func (s *replicaTarget) listen(ctx context.Context) error {
 	}
 	return c.RunFrom(p)
 }
+// consume 选择增量消息通道：Kafka 可用时自动走 Kafka，否则降级为直连 Binlog。
 func (s *replicaTarget) consume(ctx context.Context) error {
+	if ks := s.run.svc.kafka; ks != nil {
+		if ks.Available() {
+			return s.consumeKafka(ctx)
+		}
+		if ks.Configured() {
+			s.run.svc.log(s.task, "warn", fmt.Sprintf("目标 %s: Kafka 不可用，降级为直连 Binlog 模式", s.id))
+		}
+	}
+	return s.consumeDirect(ctx)
+}
+
+func (s *replicaTarget) consumeDirect(ctx context.Context) error {
 	for attempt := 0; ; attempt++ {
 		start := time.Now()
 		err := s.listen(ctx)

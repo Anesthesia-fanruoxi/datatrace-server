@@ -417,7 +417,7 @@ func (l *liveTask) prepare(g *stagedGroup, target TargetInfo, m *ConsumerMapper,
 	if err = writer.CreateDatabase(ctx, name); err != nil {
 		return err
 	}
-	if _, err = db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+t.table+checkpointSchema); err != nil {
+	if err = ensureCheckpoint(ctx, db, name, t.table); err != nil {
 		return err
 	}
 	var engine string
@@ -491,7 +491,7 @@ func (l *liveTask) prepare(g *stagedGroup, target TargetInfo, m *ConsumerMapper,
 		return err
 	}
 	defer tx.Rollback()
-	if err = t.save(ctx, tx, snap.pos, snap.gtid); err != nil {
+	if err = t.saveBaseline(ctx, tx, snap.pos, snap.gtid); err != nil {
 		return err
 	}
 	return tx.Commit()

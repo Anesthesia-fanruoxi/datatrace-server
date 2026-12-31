@@ -46,29 +46,23 @@ func main() {
 		fatal("初始化数据库失败: %v", err)
 	}
 
-	// 3. 初始化 Redis（可选，失败不阻止启动）
-	redisClient, err := database.InitRedis(&cfg.Redis)
-	if err != nil {
-		log.Printf("⚠️ Redis 初始化失败（将降级到内存缓存）: %v", err)
-	}
-
-	// 4. 创建 AppContainer（依赖注入）
-	application, err := app.NewAppContainer(cfg, db, redisClient, logs)
+	// 3. 创建 AppContainer（依赖注入）
+	application, err := app.NewAppContainer(cfg, db, logs)
 	if err != nil {
 		fatal("❌ 初始化 AppContainer 失败: %v", err)
 	}
 	defer application.Shutdown()
 
-	// 5. 启动应用
+	// 4. 启动应用
 	if err := application.Start(); err != nil {
 		fatal("❌ 启动应用失败: %v", err)
 	}
 
-	// 6. 设置 Gin
+	// 5. 设置 Gin
 	gin.SetMode(cfg.Server.Mode)
 	r := routers.SetupRouter(application)
 
-	// 7. 启动服务器
+	// 6. 启动服务器
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 	log.Printf("HTTP 服务监听 %s", addr)
 	// 优雅关闭

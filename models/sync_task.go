@@ -18,7 +18,6 @@ type SyncTask struct {
 	IsRunning   bool   `gorm:"not null;default:false;index" json:"is_running"`    // 是否正在运行
 	SyncMode    string `gorm:"size:20;not null;default:full" json:"sync_mode"`    // full/incremental
 	CurrentStep string `gorm:"size:50;default:''" json:"current_step"`            // 当前步骤: initialize/sync_data/validate
-	QueueType   string `gorm:"size:20;default:memory" json:"queue_type"`          // 队列类型: memory/redis
 
 	// 增量同步相关字段
 	IncrementalEnabled       bool   `gorm:"default:false" json:"incremental_enabled"` // 是否启用增量同步

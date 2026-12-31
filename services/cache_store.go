@@ -4,16 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"sync"
 	"time"
-
-	"datatrace/config"
-
-	"github.com/redis/go-redis/v9"
 )
 
-// CacheStore 缓存抽象接口，Redis 为可选增强，无 Redis 时降级到 MemoryCache
+// CacheStore 缓存抽象接口。当前仅提供进程内实现；保留接口便于后续扩展分布式缓存。
 type CacheStore interface {
 	// 基础 KV 操作
 	Get(ctx context.Context, key string) (string, error)
@@ -36,23 +31,13 @@ type CacheStore interface {
 	Close() error
 }
 
-// NewCacheStore 根据配置创建 CacheStore。
-// Redis 可用时返回 RedisCache，否则降级到 MemoryCache。
-func NewCacheStore(cfg *config.RedisConfig, redisClient *redis.Client) CacheStore {
-	if cfg.Enabled && redisClient != nil {
-		log.Println("✅ CacheStore: 使用 Redis")
-		return NewRedisCache(redisClient)
-	}
-	if cfg.Enabled {
-		log.Println("⚠️ CacheStore: Redis 不可用，降级到内存缓存")
-	} else {
-		log.Println("CacheStore 使用内存缓存")
-	}
+// NewCacheStore 创建进程内缓存实现。
+func NewCacheStore() CacheStore {
 	return NewMemoryCache()
 }
 
 // ============================================================
-// MemoryCache — 基于 sync.Map 的内存实现
+// MemoryCache — 基于 map 的内存实现
 // ============================================================
 
 type memoryEntry struct {
@@ -309,67 +294,4 @@ func (m *MemoryCache) SRem(_ context.Context, key string, members ...interface{}
 func (m *MemoryCache) Close() error {
 	close(m.done)
 	return nil
-}
-
-// ============================================================
-// RedisCache — 基于 go-redis 的实现
-// ============================================================
-
-// RedisCache Redis 缓存实现
-type RedisCache struct {
-	client *redis.Client
-}
-
-// NewRedisCache 创建 Redis 缓存
-func NewRedisCache(client *redis.Client) *RedisCache {
-	return &RedisCache{client: client}
-}
-
-func (r *RedisCache) Get(ctx context.Context, key string) (string, error) {
-	return r.client.Get(ctx, key).Result()
-}
-
-func (r *RedisCache) Set(ctx context.Context, key string, value interface{}, ttl time.Duration) error {
-	return r.client.Set(ctx, key, value, ttl).Err()
-}
-
-func (r *RedisCache) Del(ctx context.Context, key string) error {
-	return r.client.Del(ctx, key).Err()
-}
-
-func (r *RedisCache) Exists(ctx context.Context, key string) (bool, error) {
-	n, err := r.client.Exists(ctx, key).Result()
-	return n > 0, err
-}
-
-func (r *RedisCache) HGet(ctx context.Context, key, field string) (string, error) {
-	return r.client.HGet(ctx, key, field).Result()
-}
-
-func (r *RedisCache) HSet(ctx context.Context, key string, fields map[string]interface{}) error {
-	return r.client.HSet(ctx, key, fields).Err()
-}
-
-func (r *RedisCache) HGetAll(ctx context.Context, key string) (map[string]string, error) {
-	return r.client.HGetAll(ctx, key).Result()
-}
-
-func (r *RedisCache) HIncrBy(ctx context.Context, key, field string, incr int64) (int64, error) {
-	return r.client.HIncrBy(ctx, key, field, incr).Result()
-}
-
-func (r *RedisCache) SAdd(ctx context.Context, key string, members ...interface{}) error {
-	return r.client.SAdd(ctx, key, members...).Err()
-}
-
-func (r *RedisCache) SMembers(ctx context.Context, key string) ([]string, error) {
-	return r.client.SMembers(ctx, key).Result()
-}
-
-func (r *RedisCache) SRem(ctx context.Context, key string, members ...interface{}) error {
-	return r.client.SRem(ctx, key, members...).Err()
-}
-
-func (r *RedisCache) Close() error {
-	return r.client.Close()
 }
