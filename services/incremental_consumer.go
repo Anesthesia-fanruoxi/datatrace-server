@@ -38,7 +38,7 @@ func (s *replicaTarget) allowSkip(err error) bool {
 	var me *driver.MySQLError
 	return s.skip && (errors.As(err, &conflict) || (errors.As(err, &me) && rowError(me.Number)))
 }
-func (s *replicaTarget) report(ctx context.Context, p mysql.Position, rows int64, skipped error) {
+func (s *replicaTarget) report(ctx context.Context, p mysql.Position, rows, bytes int64, skipped error) {
 	run := s.run
 	run.mu.Lock()
 	defer run.mu.Unlock()
@@ -55,8 +55,10 @@ func (s *replicaTarget) report(ctx context.Context, p mysql.Position, rows int64
 	st.LastEventTime = time.Now().Format(time.RFC3339)
 	if skipped == nil {
 		st.EventsApplied += rows
+		st.BytesApplied += bytes
 	} else {
 		st.EventsFailed += rows
+		st.BytesFailed += bytes
 		run.svc.log(s.task, "error", fmt.Sprintf("目标 %s 已按配置跳过整个事务 (%d 行) %s: %v", s.id, rows, p, skipped))
 	}
 	run.dirty = true
@@ -79,7 +81,7 @@ func (run *syncRun) flush(ctx context.Context) {
 	if run.svc.statsSvc != nil {
 		_ = run.svc.statsSvc.UpdateStats(ctx, st)
 	}
-	run.svc.eventBus.Publish("incremental.stats", map[string]any{"task_id": st.TaskID, "target_id": id, "events_processed": st.EventsApplied, "events_failed": st.EventsFailed, "queue_len": 0, "file": p.Name, "pos": p.Pos})
+	run.svc.eventBus.Publish("incremental.stats", map[string]any{"task_id": st.TaskID, "target_id": id, "events_processed": st.EventsApplied, "events_failed": st.EventsFailed, "bytes_applied": st.BytesApplied, "bytes_failed": st.BytesFailed, "events_received": st.EventsReceived, "queue_len": 0, "file": p.Name, "pos": p.Pos})
 }
 func (s *replicaTarget) save(ctx context.Context, tx *sql.Tx, p mysql.Position, g string) error {
 	_, err := tx.ExecContext(ctx, "INSERT INTO "+s.table+" (task_id,target_id,plan,bin_file,bin_pos,gtid) VALUES (?,?,?,?,?,?) ON DUPLICATE KEY UPDATE plan=VALUES(plan),bin_file=VALUES(bin_file),bin_pos=VALUES(bin_pos),gtid=VALUES(gtid)", s.task, s.checkpointID, s.version, p.Name, p.Pos, g)

@@ -1,0 +1,24 @@
+name: datatrace-middleware
+services:
+  mysql:
+    image: hub.hzbxhd.com/middleware/mysql:9.7.4.1
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: datatrace
+      MYSQL_USER: datatrace
+      MYSQL_PASSWORD: DataTrace_dev_8459
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+      MYSQL_ROOT_HOST: localhost
+    ports: ["192.168.7.2:13306:3306"]
+    volumes: ["metadata97:/var/lib/mysql"]
+
+  vlogs:
+    image: hub.hzbxhd.com/infra/victoria-logs:v1.56.0
+    restart: unless-stopped
+    command: ["-storageDataPath=/storage", "-retentionPeriod=${VLOGS_RETENTION:-14d}", "-retention.maxDiskSpaceUsageBytes=${VLOGS_MAX_DISK:-10GiB}"]
+    ports: ["192.168.7.2:19428:9428"]
+    volumes: ["vlogs:/storage"]
+
+volumes:
+  metadata97:
+  vlogs:

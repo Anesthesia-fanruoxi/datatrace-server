@@ -12,6 +12,8 @@ type IncrementalStats struct {
 	EventsReceived int64  `json:"events_received"`
 	EventsApplied  int64  `json:"events_applied"`
 	EventsFailed   int64  `json:"events_failed"`
+	BytesApplied   int64  `json:"bytes_applied"`
+	BytesFailed    int64  `json:"bytes_failed"`
 	QueueLength    int    `json:"queue_length"`
 	LastEventTime  string `json:"last_event_time"`
 }

@@ -1,154 +1,92 @@
 package services
 
 import (
-	"bufio"
+	"context"
+	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
-	"sync"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
 	"time"
 )
 
-// TaskLogEntry 单条任务日志
-type TaskLogEntry struct {
-	Time     string `json:"time"`
-	Level    string `json:"level"`
-	Category string `json:"category"`
-	Message  string `json:"message"`
+type LogFilter struct {
+	Task     string `form:"task_id"`
+	Source   string `form:"source_id"`
+	Target   string `form:"target_id"`
+	Database string `form:"database"`
+	Table    string `form:"table_name"`
+	Kind     string `form:"kind"`
+	Level    string `form:"level"`
+	Query    string `form:"q"`
+	From     int64  `form:"from"`
+	To       int64  `form:"to"`
+	Limit    int    `form:"limit"`
 }
 
-// TaskLogService 任务日志文件服务（按 task_id 分文件存储）
-type TaskLogService struct {
-	baseDir string
-	mu      sync.Mutex
-	files   map[string]*os.File // taskID → 文件句柄
+func (s *SystemLogs) Recent(ctx context.Context, level string) ([]SystemLog, error) {
+	return s.Search(ctx, LogFilter{Level: level})
 }
-
-// NewTaskLogService 创建任务日志服务
-func NewTaskLogService(baseDir string) *TaskLogService {
-	if baseDir == "" {
-		baseDir = "logs/tasks"
+func (s *SystemLogs) Search(ctx context.Context, f LogFilter) ([]SystemLog, error) {
+	if s == nil {
+		return nil, fmt.Errorf("未启用 VictoriaLogs")
 	}
-	os.MkdirAll(baseDir, 0755)
-	return &TaskLogService{
-		baseDir: baseDir,
-		files:   make(map[string]*os.File),
+	if f.To == 0 {
+		f.To = time.Now().UnixMilli()
 	}
-}
-
-// AppendLog 追加一条日志到任务文件
-func (s *TaskLogService) AppendLog(taskID, category, message string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	f, err := s.openFile(taskID)
-	if err != nil {
-		return
+	if f.From == 0 {
+		f.From = f.To - 86400000
 	}
-
-	now := time.Now().Format("2006-01-02 15:04:05")
-	level := "INFO"
-	if strings.Contains(strings.ToLower(category), "error") || strings.Contains(strings.ToLower(message), "❌") {
-		level = "ERROR"
-	} else if strings.Contains(strings.ToLower(category), "warn") || strings.Contains(strings.ToLower(message), "⚠") {
-		level = "WARN"
+	if f.From < 0 || f.To <= f.From || f.To-f.From > 31*86400000 || len(f.Query) > 256 {
+		return nil, fmt.Errorf("查询范围无效")
 	}
-
-	line := fmt.Sprintf("%s\t%s\t%s\t%s\n", now, level, category, message)
-	f.WriteString(line)
-}
-
-// GetLogs 读取任务的所有日志
-func (s *TaskLogService) GetLogs(taskID string) []TaskLogEntry {
-	s.mu.Lock()
-	// 先 flush 确保最新
-	if f, ok := s.files[taskID]; ok {
-		f.Sync()
-	}
-	s.mu.Unlock()
-
-	path := s.logPath(taskID)
-	f, err := os.Open(path)
-	if err != nil {
-		return []TaskLogEntry{}
-	}
-	defer f.Close()
-
-	var entries []TaskLogEntry
-	scanner := bufio.NewScanner(f)
-	// 增大 buffer 防止长行截断
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			continue
+	q := "{service=\"datatrace\"}"
+	for field, value := range map[string]string{"task_id": f.Task, "source_id": f.Source, "target_id": f.Target, "level": f.Level, "kind": f.Kind, "database": f.Database, "table_name": f.Table} {
+		if len(value) > 256 {
+			return nil, fmt.Errorf("筛选条件过长")
 		}
-		parts := strings.SplitN(line, "\t", 4)
-		if len(parts) == 4 {
-			entries = append(entries, TaskLogEntry{
-				Time:     parts[0],
-				Level:    parts[1],
-				Category: parts[2],
-				Message:  parts[3],
-			})
+		if value != "" {
+			q += " " + field + ":=" + strconv.Quote(value)
 		}
 	}
-	return entries
-}
-
-// GetLogsSince 读取指定时间之后的日志
-func (s *TaskLogService) GetLogsSince(taskID string, since time.Time) []TaskLogEntry {
-	all := s.GetLogs(taskID)
-	var result []TaskLogEntry
-	sinceStr := since.Format("2006-01-02 15:04:05")
-	for _, e := range all {
-		if e.Time >= sinceStr {
-			result = append(result, e)
-		}
+	if f.Query != "" {
+		q += " _msg:~" + strconv.Quote("(?i)"+regexp.QuoteMeta(f.Query))
 	}
-	return result
-}
-
-// ClearLogs 清空任务日志（任务重启时调用）
-func (s *TaskLogService) ClearLogs(taskID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if f, ok := s.files[taskID]; ok {
-		f.Close()
-		delete(s.files, taskID)
+	if f.Limit <= 0 {
+		f.Limit = 100
 	}
-
-	path := s.logPath(taskID)
-	os.Remove(path)
-}
-
-// Close 关闭所有文件句柄
-func (s *TaskLogService) Close() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	for id, f := range s.files {
-		f.Close()
-		delete(s.files, id)
-	}
-}
-
-func (s *TaskLogService) logPath(taskID string) string {
-	return filepath.Join(s.baseDir, taskID+".log")
-}
-
-func (s *TaskLogService) openFile(taskID string) (*os.File, error) {
-	if f, ok := s.files[taskID]; ok {
-		return f, nil
-	}
-
-	path := s.logPath(taskID)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	limit := min(f.Limit, 1000)
+	params := url.Values{"query": {q}, "limit": {strconv.Itoa(limit)}, "start": {time.UnixMilli(f.From).UTC().Format(time.RFC3339Nano)}, "end": {time.UnixMilli(f.To).UTC().Format(time.RFC3339Nano)}}
+	req, err := http.NewRequestWithContext(ctx, "GET", s.endpoint+"/select/logsql/query?"+params.Encode(), nil)
 	if err != nil {
 		return nil, err
 	}
-	s.files[taskID] = f
-	return f, nil
+	res, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return nil, fmt.Errorf("VictoriaLogs HTTP %d", res.StatusCode)
+	}
+	rows := []SystemLog{}
+	dec := json.NewDecoder(io.LimitReader(res.Body, 8<<20))
+	for len(rows) < limit {
+		var row SystemLog
+		if err := dec.Decode(&row); err == io.EOF {
+			break
+		} else if err != nil {
+			return nil, err
+		}
+		rows = append(rows, row)
+	}
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Timestamp().After(rows[j].Timestamp()) })
+	return rows, nil
+}
+func (row SystemLog) Timestamp() time.Time { t, _ := time.Parse(time.RFC3339Nano, row.Time); return t }
+func (row SystemLog) Entry() map[string]string {
+	return map[string]string{"task_id": row.Task, "time": row.Timestamp().Local().Format("2006-01-02 15:04:05.000"), "level": row.Level, "category": row.Category, "message": row.Message}
 }

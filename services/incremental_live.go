@@ -444,7 +444,7 @@ func (l *liveTask) prepare(g *stagedGroup, target TargetInfo, m *ConsumerMapper,
 	if err != nil {
 		return err
 	}
-	defer snap.tx.Rollback()
+	defer snap.close()
 	reader := NewMySQLReader(l.source)
 	reader.snapshot = snap
 	progress := NewTaskProgressManager(NewEventBus())

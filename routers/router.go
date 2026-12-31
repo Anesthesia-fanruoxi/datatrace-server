@@ -3,9 +3,12 @@ package routers
 import (
 	"datatrace/api"
 	"datatrace/app"
-	"datatrace/common"
+	"datatrace/services"
+	"fmt"
 	"net/http"
 	"os"
+	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -14,11 +17,32 @@ import (
 func SetupRouter(application *app.AppContainer) *gin.Engine {
 	r := gin.New()
 
-	// 使用自定义日志中间件（写入文件）
-	r.Use(common.Logger())
-
-	// 使用恢复中间件
-	r.Use(gin.Recovery())
+	r.Use(func(c *gin.Context) {
+		start := time.Now()
+		defer func() {
+			path := c.FullPath()
+			row := services.SystemLog{Kind: "http", Level: "info"}
+			if recover() != nil {
+				row.Stack = services.Stack()
+				c.AbortWithStatus(500)
+			}
+			code := c.Writer.Status()
+			if code < 400 && (path == "/health" || path == "/api/v1/system/logs" || path == "/api/v1/system/middleware" || !strings.HasPrefix(path, "/api/")) {
+				return
+			}
+			if code >= 500 || row.Stack != "" {
+				row.Level = "error"
+			} else if code >= 400 {
+				row.Level = "warn"
+			}
+			if path == "" {
+				path = "unmatched"
+			}
+			row.Message = fmt.Sprintf("%s %s · %d · %d ms", c.Request.Method, path, code, time.Since(start).Milliseconds())
+			application.SystemLogs.Emit(row)
+		}()
+		c.Next()
+	})
 
 	// 健康检查
 	r.GET("/health", func(c *gin.Context) {
@@ -83,7 +107,7 @@ func SetupRouter(application *app.AppContainer) *gin.Engine {
 
 		// 任务控制
 		if application.TaskControlSvc != nil {
-			controlAPI := api.NewTaskControlAPI(application.TaskControlSvc, application.TaskLogSvc, application.TableStatusSvc)
+			controlAPI := api.NewTaskControlAPI(application.TaskControlSvc, application.SystemLogs, application.TableStatusSvc)
 			tasks.GET("/live-status", controlAPI.LiveStatuses)
 			tasks.POST("/:id/online", controlAPI.OnlineChange)
 			tasks.POST("/:id/start", controlAPI.Start)
@@ -92,7 +116,7 @@ func SetupRouter(application *app.AppContainer) *gin.Engine {
 			tasks.POST("/:id/resume", controlAPI.Resume)
 			tasks.GET("/:id/progress", controlAPI.GetProgress)
 			tasks.GET("/:id/logs", controlAPI.GetLogs)
-			tasks.DELETE("/:id/logs", controlAPI.ClearLogs)
+
 			tasks.GET("/:id/table-status", controlAPI.GetTableStatus)
 			tasks.GET("/:id/step-status", controlAPI.GetStepStatus)
 		}
@@ -101,7 +125,7 @@ func SetupRouter(application *app.AppContainer) *gin.Engine {
 	// Only the distribution image contains a built Vue application.
 	if _, err := os.Stat("web/index.html"); err == nil {
 		r.Static("/assets", "web/assets")
-		for _, route := range []string{"/", "/overview", "/datasources", "/credentials", "/taskconfig", "/taskmonitor", "/system/middleware"} {
+		for _, route := range []string{"/", "/overview", "/datasources", "/credentials", "/taskconfig", "/taskmonitor", "/system/middleware", "/system/logs"} {
 			r.StaticFile(route, "web/index.html")
 		}
 	}

@@ -103,6 +103,10 @@ func validatePlan(ctx context.Context, source *sql.DB, cfg *TaskConfig, targets 
 			if m.TargetDB == "" || strings.ContainsAny(m.TargetDB, "\x00`") || len(m.Tables) == 0 {
 				return fmt.Errorf("目标库映射为空或名称无效")
 			}
+			engines, err := sourceEngines(ctx, source, m)
+			if err != nil {
+				return fmt.Errorf("读取源库表引擎失败: %w", err)
+			}
 			for _, table := range m.Tables {
 				if cfg.SyncConfig.TableExistsStrategy != "drop" && cfg.SyncConfig.TableExistsStrategy != "structure_only" {
 					var engine sql.NullString
@@ -126,9 +130,12 @@ func validatePlan(ctx context.Context, source *sql.DB, cfg *TaskConfig, targets 
 				}
 				seen[src] = true
 				dest[targetUUID+dst] = true
-				var engine string
-				if err := source.QueryRowContext(ctx, "SELECT ENGINE FROM information_schema.tables WHERE TABLE_SCHEMA=? AND TABLE_NAME=?", m.SourceDB, table.SourceTable).Scan(&engine); err != nil {
-					return fmt.Errorf("无法读取源表 %s: %w", src, err)
+				engine, ok := engines[table.SourceTable]
+				// Fall back to MySQL name matching on case-insensitive instances.
+				if !ok {
+					if err := source.QueryRowContext(ctx, "SELECT ENGINE FROM information_schema.tables WHERE TABLE_SCHEMA=? AND TABLE_NAME=?", m.SourceDB, table.SourceTable).Scan(&engine); err != nil {
+						return fmt.Errorf("无法读取源表 %s: %w", src, err)
+					}
 				}
 				if engine != "InnoDB" {
 					return fmt.Errorf("%s 不支持 InnoDB 一致快照", src)
@@ -157,4 +164,33 @@ func projectedKeys(pk, fields []string) []string {
 		}
 	}
 	return pk
+}
+
+// Batch metadata requests so validation does not pay one network round trip per table.
+func sourceEngines(ctx context.Context, db *sql.DB, m DatabaseMapping) (map[string]string, error) {
+	engines := make(map[string]string, len(m.Tables))
+	for chunk := range slices.Chunk(m.Tables, 512) {
+		args := make([]any, 1, len(chunk)+1)
+		args[0] = m.SourceDB
+		for _, t := range chunk {
+			args = append(args, t.SourceTable)
+		}
+		query := "SELECT TABLE_NAME, COALESCE(ENGINE,'') FROM information_schema.tables WHERE TABLE_SCHEMA=? AND TABLE_NAME IN (?" + strings.Repeat(",?", len(chunk)-1) + ")"
+		rows, err := db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var name, engine string
+			if err = rows.Scan(&name, &engine); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			engines[name] = engine
+		}
+		if err = rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return engines, nil
 }

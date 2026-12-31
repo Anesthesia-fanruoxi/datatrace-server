@@ -9,7 +9,6 @@ import (
 	"fmt"
 	driver "github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
-	"log"
 	"sync"
 	"time"
 )
@@ -137,12 +136,11 @@ func (s *IncrementalSync) Start(ctx context.Context, id string, cfg *TaskConfig,
 		}
 	}
 	if !resume {
-		snap, err := openSnapshot(ctx, source, cfg.GetEffectiveMappings(targets[0].ID), true)
+		snap, err := openFullSnapshot(ctx, source, cfg.GetEffectiveMappings(targets[0].ID), true, cfg.Runtime.Workers)
 		if err != nil {
 			return err
 		}
-		err = s.fullSync.runFull(ctx, id, dsn, targets, snap)
-		snap.tx.Rollback()
+		func() { defer snap.close(); err = s.fullSync.runFull(ctx, id, dsn, targets, snap) }()
 		if err != nil {
 			return err
 		}
@@ -226,7 +224,6 @@ func (s *IncrementalSync) Start(ctx context.Context, id string, cfg *TaskConfig,
 	return ctx.Err()
 }
 func (s *IncrementalSync) log(taskID, category, message string) {
-	log.Printf("[IncrementalSync][%s] %s", category, message)
 	s.eventBus.Publish("task.log", map[string]interface{}{
 		"task_id": taskID, "category": category, "message": message,
 	})

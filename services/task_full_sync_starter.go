@@ -213,12 +213,13 @@ func (s *FullSyncStarter) runFull(ctx context.Context, taskID, sourceDSN string,
 		return nil
 	}
 	if snap == nil {
-		snap, err = openSnapshot(ctx, sourceDB, targetMappings[targets[0].ID], false)
+		snap, err = openFullSnapshot(ctx, sourceDB, targetMappings[targets[0].ID], false, workers)
 		if err != nil {
 			return err
 		}
-		defer snap.tx.Rollback()
+		defer snap.close()
 	}
+	s.publishLog(taskID, "sync_start", fmt.Sprintf("一致性快照连接数 %d", len(snap.all)))
 	// Step 2: 外键拓扑排序（按源库分组查外键，合并后使用 sourceDB.sourceTable 复合 key）
 	s.publishLog(taskID, "create_structure", "Step 2: 分析表依赖关系")
 	var allFKKeys []ForeignKeyInfo
@@ -460,8 +461,6 @@ func (s *FullSyncStarter) initTargetStructure(ctx context.Context, taskID string
 }
 
 func (s *FullSyncStarter) publishLog(taskID, category, message string) {
-	// 任务日志已经通过 event bus 派发到 SSE（前端可见）并由 TaskLogService 写入
-	// logs/tasks/<taskID>.log，这里不再镜像到 stdout／主日志，避免控制台刷屏
 	s.eventBus.Publish("task.log", map[string]interface{}{
 		"task_id":  taskID,
 		"category": category,

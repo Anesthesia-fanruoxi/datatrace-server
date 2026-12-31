@@ -1,0 +1,66 @@
+name: datatrace-demo
+x-mysql: &mysql
+  image: hub.hzbxhd.com/middleware/mysql:9.7.4.1
+  environment:
+    MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+    MYSQL_ROOT_HOST: localhost
+    MYSQL_USER: dt_demo
+    MYSQL_PASSWORD: DtDemo_local_245
+    MYSQL_DATABASE: shop
+  healthcheck:
+    test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysql -h 127.0.0.1 -u dt_demo shop -e 'SELECT 1' >/dev/null"]
+    interval: 3s
+    timeout: 4s
+    retries: 40
+    start_period: 40s
+
+services:
+  source:
+    <<: *mysql
+    ports: ["127.0.0.1:23306:3306"]
+    command:
+      - "--server-id=101"
+      - "--gtid-mode=ON"
+      - "--enforce-gtid-consistency=ON"
+      - "--innodb-buffer-pool-size=768M"
+      - "--max-allowed-packet=64M"
+      - "--innodb-flush-log-at-trx-commit=2"
+      - "--skip-name-resolve"
+    volumes:
+      - source-data:/var/lib/mysql
+      - ./demo/source.sql:/docker-entrypoint-initdb.d/01-source.sql:ro
+      - ./demo/test-source-init.sql:/docker-entrypoint-initdb.d/02-test-grants.sql:ro
+    restart: unless-stopped
+  target-a:
+    <<: *mysql
+    ports: ["127.0.0.1:23307:3306"]
+    command:
+      - "--server-id=102"
+      - "--skip-log-bin"
+      - "--innodb-buffer-pool-size=512M"
+      - "--max-allowed-packet=64M"
+      - "--innodb-flush-log-at-trx-commit=2"
+      - "--skip-name-resolve"
+    volumes:
+      - target-a-data:/var/lib/mysql
+      - ./demo/target-grants.sql:/docker-entrypoint-initdb.d/01-grants.sql:ro
+    restart: unless-stopped
+  target-b:
+    <<: *mysql
+    ports: ["127.0.0.1:23308:3306"]
+    command:
+      - "--server-id=103"
+      - "--skip-log-bin"
+      - "--innodb-buffer-pool-size=512M"
+      - "--max-allowed-packet=64M"
+      - "--innodb-flush-log-at-trx-commit=2"
+      - "--skip-name-resolve"
+    volumes:
+      - target-b-data:/var/lib/mysql
+      - ./demo/target-grants.sql:/docker-entrypoint-initdb.d/01-grants.sql:ro
+    restart: unless-stopped
+
+volumes:
+  source-data:
+  target-a-data:
+  target-b-data:

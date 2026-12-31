@@ -82,8 +82,8 @@ func (w *MySQLWriter) BatchInsert(ctx context.Context, database, table string, c
 		}
 		batch := rows[start:end]
 
-		var allValues []interface{}
-		var allPlaceholders []string
+		allValues := make([]any, 0, len(batch)*len(columns))
+		allPlaceholders := make([]string, 0, len(batch))
 		for _, row := range batch {
 			allPlaceholders = append(allPlaceholders, placeholders)
 			for _, v := range row {

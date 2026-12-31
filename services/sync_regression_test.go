@@ -180,6 +180,32 @@ func TestMySQLSync(t *testing.T) {
 	if os.Getenv("DATATRACE_STRESS") == "1" {
 		t.Log("100005 rows, composite PK, 1024 per batch")
 	}
+	// A later commit must not be visible to any pooled snapshot reader.
+	func() {
+		views, err := openFullSnapshot(ctx, dbs[0], cfg.GetEffectiveMappings(targets[0].ID), true, 3)
+		must(err)
+		defer views.close()
+		if len(views.all) != 3 {
+			t.Fatal("parallel snapshots not opened")
+		}
+		exec(dbs[0], "INSERT INTO "+src+".heap VALUES (77)")
+		defer dbs[0].Exec("DELETE FROM " + src + ".heap WHERE v=77")
+		for _, tx := range views.all {
+			var n int
+			must(tx.QueryRow("SELECT COUNT(*) FROM " + src + ".heap").Scan(&n))
+			if n != 5 {
+				t.Fatal("snapshot moved", n)
+			}
+		}
+	}()
+	dbs[0].SetMaxOpenConns(2)
+	single, err := openFullSnapshot(ctx, dbs[0], cfg.GetEffectiveMappings(targets[0].ID), true, 3)
+	must(err)
+	if len(single.all) != 1 {
+		t.Fatal("limited pool did not fall back")
+	}
+	single.close()
+	dbs[0].SetMaxOpenConns(0)
 	a := targets[0].ID + ".copy_items"
 	b := targets[1].ID + ".projected"
 	val := func(i int, q string) string {
@@ -205,6 +231,11 @@ func TestMySQLSync(t *testing.T) {
 		if pm.GetProgress(mode).CompletedTables != 4 {
 			t.Fatal("incorrect progress")
 		}
+		stats := pm.performance(mode).snapshot()
+		want := pm.GetProgress(mode).SyncedRows
+		if stats == nil || stats.Readers != 3 || stats.ReadRows != want || stats.Written != want || stats.Committed != want || stats.ReadBytes == 0 || stats.ReadBytes != stats.WriteBytes || stats.ReadMS <= 0 || stats.WriteMS <= 0 || stats.VerifyMS <= 0 || stats.CommitMS <= 0 {
+			t.Fatalf("unexpected performance counters for %d rows: %+v", want, stats)
+		}
 		t.Log(mode, "OK")
 	}
 	exec(dbs[1], "CREATE TRIGGER "+targets[0].ID+".mutate BEFORE INSERT ON "+a+" FOR EACH ROW SET NEW.v=42")
@@ -213,6 +244,9 @@ func TestMySQLSync(t *testing.T) {
 		t.Fatal("same-count corruption not detected")
 	}
 	expect(1, "SELECT COUNT(*) FROM "+a, "0")
+	if p := pm.performance("mismatch").snapshot(); p == nil || p.Written-p.Committed < 5 {
+		t.Fatalf("rollback counted as committed: %+v", p)
+	}
 	exec(dbs[1], "DROP TRIGGER "+targets[0].ID+".mutate")
 	cfg.SyncConfig.SyncStructureOnly = true
 	cfg.Targets[0].DatabaseMappings[0].Tables[0].SourceTable = "absent"
@@ -507,4 +541,13 @@ func TestMySQLSync(t *testing.T) {
 		t.Fatal("missing log accepted")
 	}
 	t.Log("parallel tasks, stop isolation, pause/resume and skip OK")
+}
+
+func TestCanceledSnapshotWait(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := MySQLReader{snapshot: &readSnapshot{pool: make(chan *sql.Tx)}}
+	if _, err := r.GetRowCount(ctx, "test", "test"); err != context.Canceled {
+		t.Fatal(err)
+	}
 }

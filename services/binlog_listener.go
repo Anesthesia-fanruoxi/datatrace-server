@@ -19,11 +19,34 @@ type BinlogListener struct {
 	sink    *replicaTarget
 	tx      *sql.Tx
 	rows    int64
+	bytes   int64
 	skip    error
 	changed bool
 	ddl     bool
 	xid     bool
 	last    time.Time
+}
+
+func valueBytes(v any) int64 {
+	switch x := v.(type) {
+	case []byte:
+		return int64(len(x))
+	case string:
+		return int64(len(x))
+	case nil:
+		return 0
+	default:
+		return 8
+	}
+}
+
+// rowBytes 估算 Binlog 事件携带的行数据逻辑大小（近似列值载荷，不含协议开销）。
+func rowBytes(m map[string]any) int64 {
+	var n int64
+	for _, v := range m {
+		n += valueBytes(v)
+	}
+	return n
 }
 
 func (l *BinlogListener) rollback() {
@@ -110,6 +133,7 @@ func (l *BinlogListener) OnRow(e *canal.RowsEvent) error {
 	var batch [][]any
 	err := decodeRows(e, r, func(ev *BinlogEvent) error {
 		l.rows++
+		l.bytes += rowBytes(ev.Data)
 		if l.skip != nil {
 			return nil
 		}
@@ -183,8 +207,9 @@ func (l *BinlogListener) OnPosSynced(header *replication.EventHeader, p mysql.Po
 	l.tx = nil
 	l.last = time.Now()
 	l.sink.observe(p)
-	l.sink.report(l.ctx, p, l.rows, l.skip)
+	l.sink.report(l.ctx, p, l.rows, l.bytes, l.skip)
 	l.rows = 0
+	l.bytes = 0
 	l.skip = nil
 	l.ddl = false
 	return nil

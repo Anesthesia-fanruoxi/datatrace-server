@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 )
 
 // MySQLReader 分批读取器
 type MySQLReader struct {
 	db       *sql.DB
 	snapshot *readSnapshot
+	perf     *syncPerf
 }
 
 // NewMySQLReader 创建读取器
@@ -54,9 +56,14 @@ func (r *MySQLReader) GetColumns(ctx context.Context, database, table string) ([
 func (r *MySQLReader) GetRowCount(ctx context.Context, database, table string) (int64, error) {
 	query := fmt.Sprintf("SELECT COUNT(*) FROM `%s`.`%s`", database, table)
 	var count int64
-	conn, release := r.dataSource()
+	conn, release, err := r.dataSource(ctx)
+	if err != nil {
+		return 0, err
+	}
 	defer release()
-	err := conn.QueryRowContext(ctx, query).Scan(&count)
+	start := time.Now()
+	defer r.perf.update(func(d *SyncPerformance) { d.CountMS += ms(start) })
+	err = conn.QueryRowContext(ctx, query).Scan(&count)
 	return count, err
 }
 
@@ -191,8 +198,13 @@ func (r *MySQLReader) ReadBatchByKeyset(ctx context.Context, database, table str
 	for i, c := range readCols {
 		cols[i] = ident(c)
 	}
-	conn, release := r.dataSource()
+	conn, release, err := r.dataSource(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
 	defer release()
+	start := time.Now()
+	defer r.perf.update(func(d *SyncPerformance) { d.ReadMS += ms(start); d.Reads++ })
 	pkOrder := quoteColumns(pkCols)
 
 	var query string
@@ -238,22 +250,31 @@ func (r *MySQLReader) ReadBatchByKeyset(ctx context.Context, database, table str
 
 	var result [][]interface{}
 	var lastPKValues []interface{}
+	scanArgs := make([]interface{}, len(colTypes))
 	for rows.Next() {
 		values := make([]interface{}, len(colTypes))
-		scanArgs := make([]interface{}, len(colTypes))
+
 		for i := range values {
 			scanArgs[i] = &values[i]
 		}
 		if err := rows.Scan(scanArgs...); err != nil {
 			return nil, nil, err
 		}
+		result = append(result, values)
+	}
+	if len(result) > 0 {
+		values := result[len(result)-1]
 		lastPKValues = make([]interface{}, len(pkCols))
 		for i, pk := range pkCols {
 			if idx, ok := pkIdxMap[pk]; ok {
 				lastPKValues[i] = values[idx]
 			}
 		}
-		result = append(result, values[:len(columns)])
+	}
+	if len(readCols) != len(columns) {
+		for i := range result {
+			result[i] = result[i][:len(columns)]
+		}
 	}
 	return result, lastPKValues, rows.Err()
 }

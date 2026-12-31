@@ -33,6 +33,7 @@ type TargetProgress struct {
 
 // TaskProgress 任务级进度
 type TaskProgress struct {
+	perf            *syncPerf
 	TaskID          string                    `json:"task_id"`
 	Status          string                    `json:"status"` // running/paused/completed/failed
 	TotalTables     int                       `json:"total_tables"`
@@ -65,6 +66,7 @@ func (m *TaskProgressManager) InitProgress(taskID string, tables []string) *Task
 	defer m.mu.Unlock()
 
 	progress := &TaskProgress{
+		perf:        &syncPerf{},
 		TaskID:      taskID,
 		Status:      "running",
 		TotalTables: len(tables),

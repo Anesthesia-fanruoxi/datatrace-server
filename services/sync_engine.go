@@ -57,6 +57,19 @@ func (e *SyncEngine) SyncTableForTarget(ctx context.Context, reader *MySQLReader
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(tableTimeoutMin)*time.Minute)
 		defer cancel()
 	}
+	perf := e.progressMgr.performance(taskID)
+	localReader := *reader
+	localReader.perf = perf
+	reader = &localReader
+	perf.update(func(d *SyncPerformance) {
+		if d.Started.IsZero() {
+			d.Started = time.Now()
+			d.Readers = 1
+			if reader.snapshot != nil {
+				d.Readers = len(reader.snapshot.all)
+			}
+		}
+	})
 	key := TableKey(sourceDB, sourceTable)
 	result = &SyncTableResult{Database: sourceDB, Table: sourceTable}
 	defer func() {
@@ -100,7 +113,10 @@ func (e *SyncEngine) SyncTableForTarget(ctx context.Context, reader *MySQLReader
 			e.staging.progress(0, total)
 		}
 		e.progressMgr.StartTargetTable(taskID, targetID, key, total)
-		size := reader.EstimateBatchSize(ctx, sourceDB, sourceTable, batchSize)
+		size := 0
+		if total > 0 {
+			size = reader.EstimateBatchSize(ctx, sourceDB, sourceTable, batchSize)
+		}
 		tx, err := writer.db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -109,6 +125,7 @@ func (e *SyncEngine) SyncTableForTarget(ctx context.Context, reader *MySQLReader
 		local := *writer
 		local.tx = tx
 		count := func() (int64, error) {
+			defer perf.verify(time.Now())
 			var n int64
 			err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+qualified(targetDB, targetTable)).Scan(&n)
 			return n, err
@@ -116,7 +133,9 @@ func (e *SyncEngine) SyncTableForTarget(ctx context.Context, reader *MySQLReader
 		var base, skipped int64
 		var initial tableDigest
 		if writer.appendMode {
+			start := time.Now()
 			initial, err = digest(ctx, tx, targetDB, targetTable, names)
+			perf.verify(start)
 			if err != nil {
 				return err
 			}
@@ -130,7 +149,10 @@ func (e *SyncEngine) SyncTableForTarget(ctx context.Context, reader *MySQLReader
 			if err := waitForResume(ctx); err != nil {
 				return err
 			}
-			if err := local.BatchInsert(ctx, targetDB, targetTable, names, rows); err != nil {
+			start := time.Now()
+			err := local.BatchInsert(ctx, targetDB, targetTable, names, rows)
+			perf.update(func(d *SyncPerformance) { d.WriteMS += ms(start); d.Writes++ })
+			if err != nil {
 				var me *driver.MySQLError
 				if !writer.skip || !errors.As(err, &me) || !rowError(me.Number) {
 					return err
@@ -148,8 +170,22 @@ func (e *SyncEngine) SyncTableForTarget(ctx context.Context, reader *MySQLReader
 				}
 				return insert(rows[mid:])
 			}
+			perf.batch(rows, false)
 			result.SyncedRows += int64(len(rows))
 			return nil
+		}
+		var committed int64
+		commit := func() error {
+			start := time.Now()
+			err := tx.Commit()
+			perf.update(func(d *SyncPerformance) {
+				d.CommitMS += ms(start)
+				if err == nil {
+					d.Committed += result.SyncedRows - committed
+					committed = result.SyncedRows
+				}
+			})
+			return err
 		}
 		write := func(rows [][]any) error {
 			for len(rows) > 0 {
@@ -158,7 +194,7 @@ func (e *SyncEngine) SyncTableForTarget(ctx context.Context, reader *MySQLReader
 					return err
 				}
 				if e.staging != nil {
-					if err := tx.Commit(); err != nil {
+					if err := commit(); err != nil {
 						return err
 					}
 					e.staging.progress(result.SyncedRows, total)
@@ -174,11 +210,12 @@ func (e *SyncEngine) SyncTableForTarget(ctx context.Context, reader *MySQLReader
 			e.progressMgr.UpdateTargetTableProgress(taskID, targetID, key, result.SyncedRows)
 			return nil
 		}
-		if len(pk) == 0 {
+		// A zero count in the same read view proves there are no rows to copy.
+		if total > 0 && len(pk) == 0 {
 			if err := reader.stream(ctx, sourceDB, sourceTable, names, size, write); err != nil {
 				return err
 			}
-		} else {
+		} else if total > 0 {
 			// One batch of read-ahead, cancelled and joined before returning the source connection.
 			sub, cancel := context.WithCancel(ctx)
 			type batch struct {
@@ -201,6 +238,9 @@ func (e *SyncEngine) SyncTableForTarget(ctx context.Context, reader *MySQLReader
 				var cur []any
 				for {
 					rows, next, err := reader.ReadBatchByKeyset(sub, sourceDB, sourceTable, names, pk, cur, size)
+					if err == nil {
+						perf.batch(rows, true)
+					}
 					select {
 					case <-sub.Done():
 						return
@@ -235,12 +275,17 @@ func (e *SyncEngine) SyncTableForTarget(ctx context.Context, reader *MySQLReader
 		if err := waitForResume(ctx); err != nil {
 			return err
 		}
-		if skipped == 0 {
-			src, err := reader.digest(ctx, sourceDB, sourceTable, names)
+		if skipped == 0 && (total > 0 || writer.appendMode) {
+			var src tableDigest
+			if total > 0 {
+				src, err = reader.digest(ctx, sourceDB, sourceTable, names)
+			}
 			if err != nil {
 				return fmt.Errorf("源表内容校验失败: %w", err)
 			}
+			start := time.Now()
 			dst, err := digest(ctx, tx, targetDB, targetTable, names)
+			perf.verify(start)
 			if err != nil {
 				return fmt.Errorf("目标内容校验失败: %w", err)
 			}
@@ -251,7 +296,7 @@ func (e *SyncEngine) SyncTableForTarget(ctx context.Context, reader *MySQLReader
 		if err := waitForResume(ctx); err != nil {
 			return err
 		}
-		if err := tx.Commit(); err != nil {
+		if err := commit(); err != nil {
 			return err
 		}
 		if skipped > 0 {

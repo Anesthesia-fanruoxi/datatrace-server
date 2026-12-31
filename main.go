@@ -1,8 +1,8 @@
 package main
 
 import (
+	"context"
 	"datatrace/app"
-	"datatrace/common"
 	"datatrace/config"
 	"datatrace/database"
 	"datatrace/routers"
@@ -24,20 +24,16 @@ func main() {
 		log.Fatalf("❌ 加载配置失败: %v", err)
 	}
 
-	// 1.1 初始化日志系统
-	logConfig := &common.LogConfig{
-		File:       cfg.Logging.File,
-		Level:      cfg.Logging.Level,
-		Console:    cfg.Logging.Console,
-		MaxSize:    int64(cfg.Logging.MaxSize) * 1024 * 1024, // MB 转字节
-		MaxBackups: cfg.Logging.MaxBackups,
-		MaxAge:     cfg.Logging.MaxAge,
-		Compress:   cfg.Logging.Compress,
+	endpoint := os.Getenv("DATATRACE_VLOGS")
+	if endpoint == "" {
+		endpoint = cfg.VLogs
 	}
-	if err := common.SetupLogger(logConfig); err != nil {
-		log.Printf("⚠️ 初始化日志系统失败（将继续使用控制台日志）: %v", err)
-	}
-	defer common.CloseLogger()
+	ctx, cancel := context.WithCancel(context.Background())
+	logs := services.NewSystemLogs(ctx, endpoint, cfg.Logging.QueueSize)
+	logs.Capture(cfg.Logging.Console || logs == nil, cfg.Logging.Level == "debug")
+	flush := func() { cancel(); logs.Wait() }
+	defer flush()
+	fatal := func(format string, err error) { log.Printf("[ERROR] "+format, err); flush(); os.Exit(1) }
 
 	// 2. 初始化 MySQL
 	db, err := database.InitDB(&cfg.Database)
@@ -47,7 +43,7 @@ func main() {
 		db, err = database.InitDB(&cfg.Database)
 	}
 	if err != nil {
-		log.Fatalf("初始化数据库失败: %v", err)
+		fatal("初始化数据库失败: %v", err)
 	}
 
 	// 3. 初始化 Redis（可选，失败不阻止启动）
@@ -57,15 +53,15 @@ func main() {
 	}
 
 	// 4. 创建 AppContainer（依赖注入）
-	application, err := app.NewAppContainer(cfg, db, redisClient)
+	application, err := app.NewAppContainer(cfg, db, redisClient, logs)
 	if err != nil {
-		log.Fatalf("❌ 初始化 AppContainer 失败: %v", err)
+		fatal("❌ 初始化 AppContainer 失败: %v", err)
 	}
 	defer application.Shutdown()
 
 	// 5. 启动应用
 	if err := application.Start(); err != nil {
-		log.Fatalf("❌ 启动应用失败: %v", err)
+		fatal("❌ 启动应用失败: %v", err)
 	}
 
 	// 6. 设置 Gin
@@ -73,15 +69,8 @@ func main() {
 	r := routers.SetupRouter(application)
 
 	// 7. 启动服务器
-	addr := fmt.Sprintf(":%d", cfg.Server.Port)
-	log.Println("========================================")
-	log.Println("🚀 DataTrace 数据同步系统（重构版）")
-	log.Println("========================================")
-	log.Printf("📍 监听地址: http://localhost%s", addr)
-	log.Printf("🏥 健康检查: http://localhost%s/health", addr)
-	log.Printf("📡 SSE 端点:  http://localhost%s/api/v1/sse?topics=...", addr)
-	log.Println("========================================")
-
+	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
+	log.Printf("HTTP 服务监听 %s", addr)
 	// 优雅关闭
 	go func() {
 		sigCh := make(chan os.Signal, 1)
@@ -89,22 +78,11 @@ func main() {
 		sig := <-sigCh
 		log.Printf("收到信号 %v，正在关闭...", sig)
 		application.Shutdown()
-		common.CloseLogger()
+		flush()
 		os.Exit(0)
 	}()
 
-	// 定期轮转日志（每小时检查一次）
-	go func() {
-		ticker := time.NewTicker(1 * time.Hour)
-		defer ticker.Stop()
-		for range ticker.C {
-			if err := common.RotateLog(); err != nil {
-				log.Printf("⚠️ 日志轮转失败: %v", err)
-			}
-		}
-	}()
-
 	if err := r.Run(addr); err != nil {
-		log.Fatalf("❌ 启动服务器失败: %v", err)
+		fatal("❌ 启动服务器失败: %v", err)
 	}
 }

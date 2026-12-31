@@ -8,6 +8,7 @@ import (
 
 // Config 全局配置结构
 type Config struct {
+	VLogs    string         `mapstructure:"vlogs"`
 	Database DatabaseConfig `mapstructure:"database"`
 	Server   ServerConfig   `mapstructure:"server"`
 	Security SecurityConfig `mapstructure:"security"`
@@ -17,16 +18,11 @@ type Config struct {
 
 // LoggingConfig 日志配置
 type LoggingConfig struct {
-	File       string `mapstructure:"file"`
-	Level      string `mapstructure:"level"`
-	Console    bool   `mapstructure:"console"`
-	MaxSize    int    `mapstructure:"max_size"`
-	MaxBackups int    `mapstructure:"max_backups"`
-	MaxAge     int    `mapstructure:"max_age"`
-	Compress   bool   `mapstructure:"compress"`
+	Level     string `mapstructure:"level"`
+	Console   bool   `mapstructure:"console"`
+	QueueSize int    `mapstructure:"queue_size"`
 }
 
-// DatabaseConfig 数据库配置
 type DatabaseConfig struct {
 	Host         string `mapstructure:"host"`
 	Port         int    `mapstructure:"port"`
@@ -39,6 +35,7 @@ type DatabaseConfig struct {
 
 // ServerConfig 服务器配置
 type ServerConfig struct {
+	Host string `mapstructure:"host"`
 	Port int    `mapstructure:"port"`
 	Mode string `mapstructure:"mode"`
 }

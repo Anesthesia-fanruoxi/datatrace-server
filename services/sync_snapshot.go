@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"github.com/go-mysql-org/go-mysql/mysql"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -18,22 +19,29 @@ type querySource interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-// A single repeatable-read transaction supplies every target. Never overlap result sets.
+// Each checked-out transaction has exactly one active result set.
 type readSnapshot struct {
-	mu   sync.Mutex
-	tx   *sql.Tx
+	pool chan *sql.Tx
+	all  []*sql.Tx
 	pos  mysql.Position
 	gtid string
 }
 
-func (r *MySQLReader) dataSource() (querySource, func()) {
+func (r *MySQLReader) dataSource(ctx context.Context) (querySource, func(), error) {
 	if r.snapshot == nil {
-		return r.db, func() {}
+		return r.db, func() {}, nil
 	}
-	r.snapshot.mu.Lock()
-	return r.snapshot.tx, r.snapshot.mu.Unlock
+	start := time.Now()
+	select {
+	case <-ctx.Done():
+		r.perf.wait(start)
+		return nil, nil, ctx.Err()
+	case tx := <-r.snapshot.pool:
+		r.perf.wait(start)
+		return tx, func() { r.snapshot.pool <- tx }, nil
+	}
 }
-func sourcePosition(ctx context.Context, db *sql.DB) (mysql.Position, string, error) {
+func sourcePosition(ctx context.Context, db querySource) (mysql.Position, string, error) {
 	rows, err := db.QueryContext(ctx, "SHOW BINARY LOG STATUS")
 	if err != nil {
 		rows, err = db.QueryContext(ctx, "SHOW MASTER STATUS")
@@ -109,13 +117,25 @@ func openSnapshot(ctx context.Context, db *sql.DB, mappings []DatabaseMapping, i
 				continue
 			}
 		}
-		return &readSnapshot{tx: tx, pos: before, gtid: g}, nil
+		return newSnapshot([]*sql.Tx{tx}, before, g), nil
 	}
 	return nil, fmt.Errorf("源库持续写入，未取得一致快照，请在低峰期重试")
 }
 func (r *MySQLReader) stream(ctx context.Context, db, table string, cols []string, size int, write func([][]any) error) error {
-	conn, done := r.dataSource()
+	conn, done, err := r.dataSource(ctx)
+	if err != nil {
+		return err
+	}
 	defer done()
+	start := time.Now()
+	defer func() { r.perf.update(func(d *SyncPerformance) { d.ReadMS += ms(start); d.Reads++ }) }()
+	flush := func(rows [][]any) error {
+		r.perf.update(func(d *SyncPerformance) { d.ReadMS += ms(start) })
+		r.perf.batch(rows, true)
+		err := write(rows)
+		start = time.Now()
+		return err
+	}
 	rows, err := conn.QueryContext(ctx, "SELECT "+quoteColumns(cols)+" FROM "+qualified(db, table))
 	if err != nil {
 		return err
@@ -133,7 +153,7 @@ func (r *MySQLReader) stream(ctx context.Context, db, table string, cols []strin
 		}
 		batch = append(batch, row)
 		if len(batch) == size {
-			if err := write(batch); err != nil {
+			if err := flush(batch); err != nil {
 				return err
 			}
 			batch = batch[:0]
@@ -143,7 +163,7 @@ func (r *MySQLReader) stream(ctx context.Context, db, table string, cols []strin
 		return err
 	}
 	if len(batch) > 0 {
-		return write(batch)
+		return flush(batch)
 	}
 	return nil
 }
@@ -166,7 +186,125 @@ func digest(ctx context.Context, q querySource, db, table string, cols []string)
 	return d, err
 }
 func (r *MySQLReader) digest(ctx context.Context, db, table string, cols []string) (tableDigest, error) {
-	q, release := r.dataSource()
+	q, release, err := r.dataSource(ctx)
+	if err != nil {
+		return tableDigest{}, err
+	}
 	defer release()
+	defer r.perf.verify(time.Now())
 	return digest(ctx, q, db, table, cols)
+}
+
+func newSnapshot(txs []*sql.Tx, p mysql.Position, g string) *readSnapshot {
+	s := &readSnapshot{all: txs, pool: make(chan *sql.Tx, len(txs)), pos: p, gtid: g}
+	for _, tx := range txs {
+		s.pool <- tx
+	}
+	return s
+}
+func (s *readSnapshot) close() {
+	for _, tx := range s.all {
+		tx.Rollback()
+	}
+}
+
+// Bound the number of long-lived read views. A busy source, unavailable
+// binlog status or a small connection pool keeps the single-view path.
+func openFullSnapshot(ctx context.Context, db *sql.DB, m []DatabaseMapping, incr bool, workers int) (*readSnapshot, error) {
+	if workers <= 0 {
+		workers = min(8, max(2, runtime.NumCPU()))
+	}
+	n := 0
+	first := ""
+	for _, d := range m {
+		n += len(d.Tables)
+		if first == "" && len(d.Tables) > 0 {
+			first = qualified(d.SourceDB, d.Tables[0].SourceTable)
+		}
+	}
+	n = min(n, workers, 4)
+	if limit := db.Stats().MaxOpenConnections; limit > 0 {
+		n = min(n, limit-1)
+	}
+	if n > 1 {
+		if s := alignedViews(ctx, db, first, n); s != nil {
+			return s, nil
+		}
+	}
+	return openSnapshot(ctx, db, m, incr)
+}
+
+// Establish all InnoDB views inside one unchanged binlog interval.
+// Pin the position queries to one connection and reject mixed server UUIDs.
+func alignedViews(ctx context.Context, db *sql.DB, first string, n int) (out *readSnapshot) {
+	control, err := db.Conn(ctx)
+	if err != nil {
+		return nil
+	}
+	defer control.Close()
+	var uuid string
+	if control.QueryRowContext(ctx, "SELECT @@server_uuid").Scan(&uuid) != nil || uuid == "" {
+		return nil
+	}
+	txs := make([]*sql.Tx, n)
+	defer func() {
+		if out == nil {
+			for _, tx := range txs {
+				if tx != nil {
+					tx.Rollback()
+				}
+			}
+		}
+	}()
+	var wg sync.WaitGroup
+	parallel := func(f func(int) error) bool {
+		errs := make([]error, n)
+		for i := range txs {
+			wg.Add(1)
+			go func(i int) { defer wg.Done(); errs[i] = f(i) }(i)
+		}
+		wg.Wait()
+		for _, e := range errs {
+			if e != nil {
+				return false
+			}
+		}
+		return true
+	}
+	if !parallel(func(i int) error {
+		tx, e := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+		if e != nil {
+			return e
+		}
+		txs[i] = tx
+		var id string
+		if e = tx.QueryRowContext(ctx, "SELECT @@server_uuid").Scan(&id); e != nil {
+			return e
+		}
+		if id != uuid {
+			return fmt.Errorf("快照连接来自不同实例")
+		}
+		return nil
+	}) {
+		return nil
+	}
+	p, g, e := sourcePosition(ctx, control)
+	if e != nil || p.Name == "" {
+		return nil
+	}
+	if !parallel(func(i int) error {
+		var one int
+		e := txs[i].QueryRowContext(ctx, "SELECT 1 FROM "+first+" LIMIT 1").Scan(&one)
+		if e == sql.ErrNoRows {
+			return nil
+		}
+		return e
+	}) {
+		return nil
+	}
+	after, gtid, e := sourcePosition(ctx, control)
+	if e != nil || p != after || g != gtid {
+		return nil
+	}
+	return newSnapshot(txs, p, g)
 }

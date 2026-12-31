@@ -27,7 +27,7 @@ type TaskControlService struct {
 	syncStarter    *FullSyncStarter
 	incrSync       *IncrementalSync
 	eventBus       *EventBus
-	logSvc         *TaskLogService
+	logSvc         *SystemLogs
 	tableStatusSvc *TaskTableStatusService
 }
 
@@ -41,7 +41,7 @@ func NewTaskControlService(
 	syncStarter *FullSyncStarter,
 	incrSync *IncrementalSync,
 	eventBus *EventBus,
-	logSvc *TaskLogService,
+	logSvc *SystemLogs,
 	tableStatusSvc *TaskTableStatusService,
 ) *TaskControlService {
 	ctl := &TaskControlService{
@@ -123,6 +123,7 @@ func (s *TaskControlService) start(taskID string, recovery bool) error {
 	if err != nil {
 		return err
 	}
+	s.logSvc.Bind(taskID, task.SourceID)
 	gate := ctx.Value(gateKey{}).(*pauseGate)
 	gate.mu.Lock()
 	defer gate.mu.Unlock()
@@ -136,6 +137,7 @@ func (s *TaskControlService) start(taskID string, recovery bool) error {
 	if paused {
 		gate.paused = make(chan struct{})
 	} else if err := s.state(taskID, "running", step, true); err != nil {
+		s.logSvc.Unbind(taskID)
 		s.execMgr.Unregister(taskID)
 		return err
 	}
@@ -151,13 +153,15 @@ func (s *TaskControlService) start(taskID string, recovery bool) error {
 		var runErr error
 		defer func() {
 			if r := recover(); r != nil {
-				runErr = fmt.Errorf("任务异常: %v", r)
+				s.logSvc.Emit(SystemLog{Kind: "task", Task: taskID, Level: "error", Category: "panic", Message: "同步任务异常", Stack: Stack()})
+				runErr = fmt.Errorf("任务异常")
 			}
 			// Serialize terminal transitions with pause/resume.
 			gate := ctx.Value(gateKey{}).(*pauseGate)
 			gate.mu.Lock()
 			defer gate.mu.Unlock()
 			defer s.execMgr.Unregister(taskID)
+			defer s.logSvc.Unbind(taskID)
 			status, step := "completed", "completed"
 			if ctx.Err() != nil {
 				// A process shutdown must leave the durable running intent intact so
@@ -166,7 +170,8 @@ func (s *TaskControlService) start(taskID string, recovery bool) error {
 				if context.Cause(ctx) == ErrAppShutdown {
 					return
 				}
-				status, step = "stopped", ""
+				s.syncStarter.progressMgr.setStatus(taskID, "stopped")
+				return
 			} else if runErr != nil {
 				status, step = "failed", ""
 				s.syncStarter.publishLog(taskID, "error", runErr.Error())
@@ -268,6 +273,11 @@ func (s *TaskControlService) state(id, status, step string, active bool) error {
 	if err := s.db.Model(&models.SyncTask{}).Where("id = ?", id).Updates(fields).Error; err != nil {
 		return err
 	}
+	level := "info"
+	if status == "failed" {
+		level = "error"
+	}
+	s.logSvc.Emit(SystemLog{Kind: "task", Category: "state", Level: level, Task: id, Message: "任务状态 · " + status + " " + step})
 	fields["task_id"] = id
 	s.eventBus.Publish("task.detail", fields)
 	return nil

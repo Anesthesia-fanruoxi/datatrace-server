@@ -5,6 +5,7 @@ import (
 	"datatrace/app"
 	"datatrace/common"
 	"datatrace/models"
+	"datatrace/services"
 	"github.com/gin-gonic/gin"
 	"runtime"
 	"time"
@@ -34,7 +35,7 @@ func registerSystem(v1 *gin.RouterGroup, a *app.AppContainer) {
 			if dbInfo["status"] == "healthy" {
 				var ds []models.DataSource
 				var active []models.SyncTask
-				if a.DB.WithContext(ctx).Select("id", "name").Order("name").Find(&ds).Error != nil || a.DB.WithContext(ctx).Select("id", "name", "status").Where("is_running = ? OR status = ?", true, "failed").Find(&active).Error != nil {
+				if a.DB.WithContext(ctx).Select("id", "name").Order("name").Find(&ds).Error != nil || a.DB.WithContext(ctx).Select("id", "name", "status").Find(&active).Error != nil {
 					dbInfo["status"] = "unhealthy"
 				} else {
 					for _, d := range ds {
@@ -70,7 +71,12 @@ func registerSystem(v1 *gin.RouterGroup, a *app.AppContainer) {
 	})
 	v1.GET("/system/logs", func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
-		list, err := a.SystemLogs.Recent(c.Request.Context(), c.Query("level"))
+		var filter services.LogFilter
+		if err := c.ShouldBindQuery(&filter); err != nil {
+			common.BadRequest(c, "日志参数无效")
+			return
+		}
+		list, err := a.SystemLogs.Search(c.Request.Context(), filter)
 		if err != nil {
 			common.InternalServerError(c, "暂时无法读取集中日志")
 			return

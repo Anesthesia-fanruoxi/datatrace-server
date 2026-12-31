@@ -36,13 +36,19 @@ func (b *EventBus) Publish(eventType string, data interface{}) {
 	b.mu.RUnlock()
 
 	for _, handler := range handlers {
-		go func(h EventHandler) {
+		dispatch := func(h EventHandler) {
 			defer func() {
 				if r := recover(); r != nil {
 					log.Printf("[EventBus] panic in handler for event '%s': %v", eventType, r)
 				}
 			}()
 			h(data)
-		}(handler)
+		}
+		// Enqueue log and table events before a task exits. Never wait for network I/O here.
+		if eventType == "task.log" || eventType == "task.table_status" {
+			dispatch(handler)
+		} else {
+			go dispatch(handler)
+		}
 	}
 }

@@ -3,6 +3,7 @@ package api
 import (
 	"datatrace/common"
 	"datatrace/services"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -10,12 +11,12 @@ import (
 // TaskControlAPI 任务控制 API
 type TaskControlAPI struct {
 	service        *services.TaskControlService
-	logSvc         *services.TaskLogService
+	logSvc         *services.SystemLogs
 	tableStatusSvc *services.TaskTableStatusService
 }
 
 // NewTaskControlAPI 创建任务控制 API
-func NewTaskControlAPI(svc *services.TaskControlService, logSvc *services.TaskLogService, tableStatusSvc *services.TaskTableStatusService) *TaskControlAPI {
+func NewTaskControlAPI(svc *services.TaskControlService, logSvc *services.SystemLogs, tableStatusSvc *services.TaskTableStatusService) *TaskControlAPI {
 	return &TaskControlAPI{service: svc, logSvc: logSvc, tableStatusSvc: tableStatusSvc}
 }
 
@@ -62,6 +63,10 @@ func (api *TaskControlAPI) Resume(c *gin.Context) {
 // GetProgress 获取任务进度
 func (api *TaskControlAPI) GetProgress(c *gin.Context) {
 	id := c.Param("id")
+	if c.Query("summary") == "performance" {
+		common.Success(c, api.service.Performance(id))
+		return
+	}
 	progress := api.service.GetProgress(id)
 	if progress == nil {
 		common.Success(c, gin.H{"message": "暂无进度信息"})
@@ -70,24 +75,18 @@ func (api *TaskControlAPI) GetProgress(c *gin.Context) {
 	common.Success(c, progress)
 }
 
-// GetLogs 获取任务日志（从文件读取）
+// GetLogs 按时间正序返回最近的任务日志。
 func (api *TaskControlAPI) GetLogs(c *gin.Context) {
-	id := c.Param("id")
-	if api.logSvc == nil {
-		common.Success(c, []services.TaskLogEntry{})
+	rows, err := api.logSvc.Search(c.Request.Context(), services.LogFilter{Task: c.Param("id"), Limit: 500, From: time.Now().Add(-14 * 24 * time.Hour).UnixMilli()})
+	if err != nil {
+		common.InternalServerError(c, "历史日志暂不可用")
 		return
 	}
-	entries := api.logSvc.GetLogs(id)
-	common.Success(c, entries)
-}
-
-// ClearLogs 清空任务日志
-func (api *TaskControlAPI) ClearLogs(c *gin.Context) {
-	id := c.Param("id")
-	if api.logSvc != nil {
-		api.logSvc.ClearLogs(id)
+	entries := make([]map[string]string, 0, len(rows))
+	for i := len(rows) - 1; i >= 0; i-- {
+		entries = append(entries, rows[i].Entry())
 	}
-	common.Success(c, gin.H{"message": "日志已清空"})
+	common.Success(c, entries)
 }
 
 // GetTableStatus 获取任务表同步状态

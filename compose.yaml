@@ -34,12 +34,9 @@ services:
         security:
           encryption_key: "$$(random_hex)"
         logging:
-          file: logs/datatrace.log
+          queue_size: 2048
           level: info
           console: true
-          max_size: 50
-          max_backups: 5
-          max_age: 14
         EOF
           chown 10001:10001 /settings/tmp
           mv /settings/tmp /settings/config.yaml
@@ -51,7 +48,7 @@ services:
         chmod 0400 /db-secret/password /db-secret/root
         touch /db-secret/initialized
   mysql:
-    image: mysql:8.0
+    image: hub.hzbxhd.com/middleware/mysql:9.7.4.1
     restart: unless-stopped
     depends_on:
       init:
@@ -64,7 +61,7 @@ services:
       MYSQL_ROOT_HOST: localhost
     volumes:
       - db-secret:/db-secret:ro
-      - metadata:/var/lib/mysql
+      - metadata97:/var/lib/mysql
     networks: [private]
     healthcheck:
       test: ["CMD-SHELL", "MYSQL_PWD=$$(cat /db-secret/password) mysql -h 127.0.0.1 -u datatrace datatrace -e 'SELECT 1' >/dev/null"]
@@ -72,11 +69,11 @@ services:
       timeout: 4s
       retries: 24
   vlogs:
-    image: victoriametrics/victoria-logs:v1.55.0
+    image: hub.hzbxhd.com/infra/victoria-logs:v1.56.0
     command:
       - -storageDataPath=/storage
-      - -retentionPeriod=14d
-      - -retention.maxDiskSpaceUsageBytes=10GiB
+      - -retentionPeriod=${VLOGS_RETENTION:-14d}
+      - -retention.maxDiskSpaceUsageBytes=${VLOGS_MAX_DISK:-10GiB}
       - -storage.minFreeDiskSpaceBytes=1GiB
     networks: [private]
     volumes:
@@ -101,7 +98,6 @@ services:
       - "127.0.0.1:${DATATRACE_PORT:-8090}:8090"
     volumes:
       - settings:/settings:ro
-      - logs:/app/logs
     security_opt:
       - no-new-privileges:true
     healthcheck:
@@ -114,8 +110,7 @@ networks:
     internal: true
   access: {}
 volumes:
-  metadata:
+  metadata97:
   settings:
   db-secret:
-  logs:
   vlogs:

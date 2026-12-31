@@ -43,7 +43,11 @@ func NewCacheStore(cfg *config.RedisConfig, redisClient *redis.Client) CacheStor
 		log.Println("✅ CacheStore: 使用 Redis")
 		return NewRedisCache(redisClient)
 	}
-	log.Println("⚠️  CacheStore: Redis 不可用，降级到内存缓存")
+	if cfg.Enabled {
+		log.Println("⚠️ CacheStore: Redis 不可用，降级到内存缓存")
+	} else {
+		log.Println("CacheStore 使用内存缓存")
+	}
 	return NewMemoryCache()
 }
 
