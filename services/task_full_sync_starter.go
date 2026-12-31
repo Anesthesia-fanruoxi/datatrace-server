@@ -171,7 +171,7 @@ func (s *FullSyncStarter) runFull(ctx context.Context, taskID, sourceDSN string,
 	for _, t := range targets {
 		s.progressMgr.InitTargetProgress(taskID, t.ID, t.Name, keys(t.ID))
 	}
-	// 初始化表状态到 Redis（合并所有目标的表）
+	// 初始化表状态到进程内缓存（合并所有目标的表）
 	if s.tableStatusSvc != nil {
 		var tableInfos []TableStatusInfo
 		for id, mappings := range targetMappings {
@@ -468,7 +468,7 @@ func (s *FullSyncStarter) publishLog(taskID, category, message string) {
 	})
 }
 
-// publishTableStatus 更新表状态到 Redis 并发布 SSE 事件
+// publishTableStatus 更新表状态到缓存并发布 SSE 事件
 func (s *FullSyncStarter) publishTableStatus(taskID, targetTable, sourceTable, status string) {
 	if s.tableStatusSvc != nil {
 		s.tableStatusSvc.UpdateTableStatus(taskID, targetTable, sourceTable, status)

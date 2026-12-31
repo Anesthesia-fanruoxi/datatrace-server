@@ -10,8 +10,8 @@ const (
 	tableStatusTTL = 24 * time.Hour
 )
 
-// TaskTableStatusService 管理任务表同步状态（Redis Hash 存储）
-// Key: task:{taskID}:tables  →  Hash{ targetTable: status }
+// TaskTableStatusService 管理任务表同步状态（进程内缓存存储）
+// Key: task:{taskID}:tables  →  { targetTable: status }
 type TaskTableStatusService struct {
 	cache    CacheStore
 	eventBus *EventBus

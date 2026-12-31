@@ -1,5 +1,7 @@
 # Services 方法文档
 
+> ⚠️ 历史设计文档：Redis 已移除（缓存改为进程内），增量消息存储改为可选 Kafka（不可用时自动直连 Binlog）。当前实现以 `docs/architecture/运行架构.md`、`docs/architecture/Kafka.md` 为准。
+
 ## 文档说明
 
 本文档列出 `services/` 目录下所有文件的核心类型和方法。

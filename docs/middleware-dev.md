@@ -23,10 +23,4 @@ database:
   database: datatrace
   max_open_conns: 30
   max_idle_conns: 5
-redis:
-  enabled: false
-```
-
-后端目录执行 `go run .`，前端目录执行 `npm run dev -- --host 127.0.0.1`。打开 http://127.0.0.1:3000/system/middleware 检查连接和日志。
-
 明文密码仅供开发，首次创建空数据卷时生效。已有数据库沿用原密码，请勿删除数据卷。
