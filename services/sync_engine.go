@@ -7,6 +7,7 @@ import (
 	"fmt"
 	driver "github.com/go-sql-driver/mysql"
 	"log"
+	"slices"
 	"sync"
 	"time"
 )
@@ -37,6 +38,7 @@ func NewSyncEngine(progressMgr *TaskProgressManager, eventBus *EventBus) *SyncEn
 type SyncTableResult struct {
 	Database   string
 	Table      string
+	Payload    int64
 	TotalRows  int64
 	SyncedRows int64
 	Error      error
@@ -110,42 +112,35 @@ func (e *SyncEngine) SyncTableForTarget(ctx context.Context, reader *MySQLReader
 		if err != nil {
 			return err
 		}
-		total, err := reader.GetRowCount(ctx, sourceDB, sourceTable)
-		if err != nil {
-			return err
+		stage := writer.stages[key]
+		dest := targetTable
+		if stage != nil {
+			if stage.db != targetDB || stage.name != targetTable || stage.private == "" {
+				return fmt.Errorf("暂存表映射不匹配 %s", key)
+			}
+			dest = stage.private
 		}
-		result.TotalRows = total
-		if e.staging != nil {
-			e.staging.progress(0, total)
-		}
+		var total int64
+		_ = reader.db.QueryRowContext(ctx, "SELECT COALESCE(TABLE_ROWS,0) FROM information_schema.tables WHERE table_schema=? AND table_name=?", sourceDB, sourceTable).Scan(&total)
 		e.progressMgr.StartTargetTable(taskID, targetID, key, total)
-		size := 0
-		if total > 0 {
-			size = reader.EstimateBatchSize(ctx, sourceDB, sourceTable, batchSize)
+		size := min(reader.EstimateBatchSize(ctx, sourceDB, sourceTable, batchSize), 10000, 65535/len(names))
+		if size < 1 {
+			return fmt.Errorf("列数超出批量写入上限")
 		}
 		tx, err := writer.db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer func() { tx.Rollback() }()
-		local := *writer
-		local.tx = tx
-		count := func() (int64, error) {
-			defer perf.verify(time.Now())
-			var n int64
-			err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+qualified(targetDB, targetTable)).Scan(&n)
-			return n, err
-		}
-		var base, skipped int64
+		var batch insertBatch
+		useLoad := writer.loadData && writer.directDrop && !writer.skip && stage == nil && e.staging == nil && loadable(filterColumns(columns, fields))
+		var raw []byte
+		var skipped, payload int64
 		var initial tableDigest
 		if writer.appendMode {
 			start := time.Now()
-			initial, err = digest(ctx, tx, targetDB, targetTable, names)
+			initial, err = digest(ctx, tx, targetDB, dest, names, "")
 			perf.verify(start)
-			if err != nil {
-				return err
-			}
-			base, err = count()
 			if err != nil {
 				return err
 			}
@@ -156,7 +151,15 @@ func (e *SyncEngine) SyncTableForTarget(ctx context.Context, reader *MySQLReader
 				return err
 			}
 			start := time.Now()
-			err := local.BatchInsert(ctx, targetDB, targetTable, names, rows)
+			var err error
+			if useLoad {
+				raw, useLoad = encodeLoad(raw[:0], rows, len(names))
+			}
+			if useLoad {
+				err = loadRows(ctx, tx, targetDB, dest, names, raw, len(rows))
+			} else {
+				err = batch.exec(ctx, tx, targetDB, dest, names, rows, size)
+			}
 			perf.update(func(d *SyncPerformance) { d.WriteMS += ms(start); d.Writes++ })
 			if err != nil {
 				var me *driver.MySQLError
@@ -176,138 +179,167 @@ func (e *SyncEngine) SyncTableForTarget(ctx context.Context, reader *MySQLReader
 				}
 				return insert(rows[mid:])
 			}
+			payload += payloadSize(rows)
+			result.Payload = payload
 			perf.batch(rows, false)
 			result.SyncedRows += int64(len(rows))
 			return nil
 		}
-		var committed int64
-		commit := func() error {
+		var committed, committedBytes int64
+		// Amortize slow fsyncs on narrow rows, but bound undo for wide rows.
+		limit := min(int64(size)*4, 50000)
+		var transactions int64
+		direct := writer.directDrop && stage == nil && e.staging == nil
+		b := e.metrics.analytics()
+		dim := BIDim{taskID, writer.biSourceID, targetID, sourceDB, sourceTable, targetDB, targetTable, "full"}
+		commitBatch := func() error {
+			delta := BICount{Inserts: result.SyncedRows - committed, Payload: payload - committedBytes, Transactions: 1}
+			if direct && delta.Inserts > 0 && b != nil {
+				if err := queueBI(ctx, tx, writer.biDatabase, []biBucket{{Stamp: time.Now().UnixMilli(), BIDim: dim, BICount: delta}}); err != nil {
+					return err
+				}
+			}
 			start := time.Now()
 			err := tx.Commit()
 			perf.update(func(d *SyncPerformance) {
 				d.CommitMS += ms(start)
 				if err == nil {
-					delta := result.SyncedRows - committed
-					d.Committed += delta
-					committed = result.SyncedRows
-					if delta > 0 && e.metrics != nil {
-						e.metrics.AddRows(delta)
+					if stage != nil {
+						d.Staged += result.SyncedRows - committed
+					} else if e.staging != nil || direct {
+						d.Committed += result.SyncedRows - committed
 					}
 				}
 			})
-			return err
+			if err != nil {
+				return err
+			}
+			if direct && delta.Inserts > 0 {
+				b.commit(taskID, targetID, delta, start, 0)
+				if e.metrics != nil {
+					e.metrics.AddOps(map[string]opCounts{TableKey(targetDB, targetTable): {Insert: delta.Inserts}})
+				}
+			}
+			if (stage != nil || direct) && time.Since(start) > 25*time.Millisecond {
+				limit = min(limit*2, 50000)
+			}
+			committedBytes = payload
+			committed = result.SyncedRows
+			transactions++
+			return nil
 		}
 		write := func(rows [][]any) error {
+			e.metrics.analytics().read(taskID, targetID, int64(len(rows)))
 			for len(rows) > 0 {
 				n := min(len(rows), 10000, 65535/len(names))
 				if err := insert(rows[:n]); err != nil {
 					return err
 				}
-				if e.staging != nil {
-					if err := commit(); err != nil {
+				if e.staging != nil || (stage != nil || direct) && (result.SyncedRows-committed >= limit || payload-committedBytes >= 32<<20) {
+					if err := commitBatch(); err != nil {
 						return err
 					}
-					e.staging.progress(result.SyncedRows, total)
+					if e.staging != nil {
+						e.staging.progress(result.SyncedRows, max(total, result.SyncedRows))
+					}
 					next, err := writer.db.BeginTx(ctx, nil)
 					if err != nil {
 						return err
 					}
 					tx = next
-					local.tx = tx
+					batch.stmt = nil // Commit closed the previous transaction’s statement.
 				}
 				rows = rows[n:]
 			}
 			e.progressMgr.UpdateTargetTableProgress(taskID, targetID, key, result.SyncedRows)
 			return nil
 		}
-		// A zero count in the same read view proves there are no rows to copy.
-		if total > 0 && len(pk) == 0 {
-			if err := reader.stream(ctx, sourceDB, sourceTable, names, size, write); err != nil {
-				return err
-			}
-		} else if total > 0 {
-			// One batch of read-ahead, cancelled and joined before returning the source connection.
-			sub, cancel := context.WithCancel(ctx)
-			type batch struct {
-				rows [][]any
-				err  error
-			}
-			ch := make(chan batch)
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				defer close(ch)
-				defer func() {
-					if r := recover(); r != nil {
-						select {
-						case ch <- batch{err: fmt.Errorf("读取异常: %v", r)}:
-						case <-sub.Done():
-						}
-					}
-				}()
-				var cur []any
-				for {
-					rows, next, err := reader.ReadBatchByKeyset(sub, sourceDB, sourceTable, names, pk, cur, size)
-					if err == nil {
-						perf.batch(rows, true)
-					}
-					select {
-					case <-sub.Done():
-						return
-					case ch <- batch{rows, err}:
-					}
-					if err != nil || len(rows) < size {
-						return
-					}
-					cur = next
-				}
-			}()
-			defer func() { cancel(); <-done }()
-			for b := range ch {
-				if b.err != nil {
-					return b.err
-				}
-				if err := write(b.rows); err != nil {
-					return err
-				}
-			}
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		actual, err := count()
+		src, err := reader.scanFull(ctx, qualified(sourceDB, sourceTable), columns, pk, names, size, write)
 		if err != nil {
 			return err
 		}
-		if result.SyncedRows+skipped != total || actual != base+result.SyncedRows {
-			return fmt.Errorf("行数校验失败，源 %d，写入 %d，目标新增 %d", total, result.SyncedRows, actual-base)
+		total = src.count
+		result.TotalRows = total
+		e.progressMgr.StartTargetTable(taskID, targetID, key, total)
+		if e.staging != nil {
+			e.staging.progress(result.SyncedRows, total)
 		}
 		if err := waitForResume(ctx); err != nil {
 			return err
 		}
-		if skipped == 0 && (total > 0 || writer.appendMode) {
-			var src tableDigest
-			if total > 0 {
-				src, err = reader.digest(ctx, sourceDB, sourceTable, names)
+		start := time.Now()
+		var dst tableDigest
+		if stage != nil && len(src.parts) > 1 && slices.Contains(names, pk[0]) {
+			for i, where := range src.ranges {
+				var part tableDigest
+				part, err = digest(ctx, tx, targetDB, dest, names, where)
+				if err != nil {
+					break
+				}
+				if part != src.parts[i] {
+					err = fmt.Errorf("表 %s 第 %d 分片内容校验不一致，源 %d 行，目标 %d 行", key, i+1, src.parts[i].count, part.count)
+					break
+				}
+				dst.count += part.count
+				dst.sum += part.sum
+				dst.xor ^= part.xor
 			}
-			if err != nil {
-				return fmt.Errorf("源表内容校验失败: %w", err)
+		} else {
+			dst, err = digest(ctx, tx, targetDB, dest, names, "")
+		}
+		perf.verify(start)
+		if err != nil {
+			return fmt.Errorf("目标内容校验失败: %w", err)
+		}
+		if result.SyncedRows+skipped != total || dst.count != initial.count+result.SyncedRows {
+			return fmt.Errorf("行数校验失败，源 %d，写入 %d，目标新增 %d", total, result.SyncedRows, dst.count-initial.count)
+		}
+		if skipped == 0 && (dst.sum != initial.sum+src.sum || dst.xor != (initial.xor^src.xor)) {
+			if direct {
+				return fmt.Errorf("表 %s 内容校验不一致，已提交 %d 行，须重新删表同步", key, committed)
 			}
-			start := time.Now()
-			dst, err := digest(ctx, tx, targetDB, targetTable, names)
-			perf.verify(start)
-			if err != nil {
-				return fmt.Errorf("目标内容校验失败: %w", err)
-			}
-			if dst.sum != initial.sum+src.sum || dst.xor != (initial.xor^src.xor) {
-				return fmt.Errorf("表 %s 内容校验不一致，已取消本表写入", key)
-			}
+			return fmt.Errorf("表 %s 内容校验不一致，已取消本表写入", key)
 		}
 		if err := waitForResume(ctx); err != nil {
 			return err
 		}
-		if err := commit(); err != nil {
+		receipt := ""
+		n := BICount{Inserts: result.SyncedRows, Skipped: skipped, Payload: payload, Transactions: transactions + 1}
+		if b != nil && e.staging == nil && !direct {
+
+			box := biOutbox
+			if stage != nil {
+				box = "_dt_pending_" + privateID()
+				if err := createFullReceipt(ctx, writer, box); err != nil {
+					return err
+				}
+				receipt = box
+				defer discardPrivate(writer.db, qualified(writer.biDatabase, box))
+			}
+			if err := queueBITo(ctx, tx, writer.biDatabase, box, []biBucket{{Stamp: time.Now().UnixMilli(), BIDim: dim, BICount: n}}); err != nil {
+				return err
+			}
+		}
+		start = time.Now()
+		if err := commitBatch(); err != nil {
 			return err
+		}
+		if stage != nil {
+			if err := stage.publish(ctx, writer, receipt); err != nil {
+				return err
+			}
+		}
+		if e.staging == nil && !direct {
+			perf.update(func(d *SyncPerformance) { d.Committed += result.SyncedRows })
+			if e.metrics != nil {
+				e.metrics.AddOps(map[string]opCounts{TableKey(targetDB, targetTable): {Insert: result.SyncedRows, Skipped: skipped}})
+			}
+			if b != nil {
+				b.commit(taskID, targetID, n, start, 0)
+				if skipped > 0 {
+					b.alert(taskID, "skipped", float64(skipped), "全量跳过行数")
+				}
+			}
 		}
 		if skipped > 0 {
 			return fmt.Errorf("已写入 %d 行，跳过 %d 行，请核对", result.SyncedRows, skipped)

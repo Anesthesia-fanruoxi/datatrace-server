@@ -11,6 +11,7 @@ type SyncPerformance struct {
 	Readers    int       `json:"readers"`
 	ReadRows   int64     `json:"read_rows"`
 	Written    int64     `json:"written"`
+	Staged     int64     `json:"staged"`
 	Committed  int64     `json:"committed"`
 	ReadBytes  int64     `json:"read_bytes"`
 	WriteBytes int64     `json:"write_bytes"`

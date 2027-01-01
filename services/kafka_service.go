@@ -25,18 +25,19 @@ const (
 
 // KafkaFlow UI 展示用：一个 topic 对应一个增量分组的采集/消费进度。
 type KafkaFlow struct {
-	Topic          string `json:"topic"`
-	TaskID         string `json:"task_id"`
-	TargetID       string `json:"target_id"`
-	Group          string `json:"group"`
-	Produced       int64  `json:"produced"`
-	ProducedRows   int64  `json:"produced_rows"`
-	ProducedOffset int64  `json:"produced_offset"`
-	Consumed       int64  `json:"consumed"`
-	ConsumedRows   int64  `json:"consumed_rows"`
-	ConsumedOffset int64  `json:"consumed_offset"`
-	Lag            int64  `json:"lag"`
-	UpdatedAt      string `json:"updated_at"`
+	Topic            string `json:"topic"`
+	TaskID           string `json:"task_id"`
+	TargetID         string `json:"target_id"`
+	Group            string `json:"group"`
+	Produced         int64  `json:"produced"`
+	ProducedRows     int64  `json:"produced_rows"`
+	ProducedOffset   int64  `json:"produced_offset"`
+	ConsumedMessages int64  `json:"consumed_messages"`
+	Consumed         int64  `json:"consumed"`
+	ConsumedRows     int64  `json:"consumed_rows"`
+	ConsumedOffset   int64  `json:"consumed_offset"`
+	Lag              int64  `json:"lag"`
+	UpdatedAt        string `json:"updated_at"`
 }
 
 // KafkaRecent 最近经过 Kafka 的增量消息摘要（内存环形缓冲，重启清空）。
@@ -62,6 +63,7 @@ type KafkaService struct {
 	status   string // disabled / healthy / unhealthy
 	lastErr  string
 	checked  time.Time
+	pingMS   float64
 	flowMu   sync.Mutex
 	flows    map[string]*KafkaFlow
 	recent   []KafkaRecent
@@ -76,12 +78,12 @@ func NewKafkaService(cfg config.KafkaConfig) *KafkaService {
 		cfg.TopicPrefix = "datatrace-cdc"
 	}
 	k := &KafkaService{
-		cfg:     cfg,
-		status:  "disabled",
-		flows:   map[string]*KafkaFlow{},
-		recent:  make([]KafkaRecent, kafkaFlowRecentCap),
-		stopCh:  make(chan struct{}),
-		done:    make(chan struct{}),
+		cfg:    cfg,
+		status: "disabled",
+		flows:  map[string]*KafkaFlow{},
+		recent: make([]KafkaRecent, kafkaFlowRecentCap),
+		stopCh: make(chan struct{}),
+		done:   make(chan struct{}),
 	}
 	if len(cfg.Brokers) == 0 {
 		close(k.done)
@@ -135,8 +137,10 @@ func (k *KafkaService) Start() {
 func (k *KafkaService) probe() {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
+	start := time.Now()
 	err := k.admin.Ping(ctx)
 	k.mu.Lock()
+	k.pingMS = float64(time.Since(start)) / 1e6
 	defer k.mu.Unlock()
 	k.checked = time.Now()
 	if err != nil {
@@ -191,6 +195,7 @@ func (k *KafkaService) Status() map[string]any {
 		"prefix":  k.cfg.TopicPrefix,
 	}
 	if !k.checked.IsZero() {
+		out["ping_ms"] = k.pingMS
 		out["checked"] = k.checked
 	}
 	if k.lastErr != "" {
@@ -244,18 +249,22 @@ func (k *KafkaService) ProduceSync(ctx context.Context, topic string, value []by
 }
 
 // NewConsumer 创建手动位点的消费者（从指定 offset 开始，禁止自动提交）。
-func (k *KafkaService) NewConsumer(topic string, offset int64) (*kgo.Client, error) {
+func (k *KafkaService) NewConsumer(topic string, offset int64, parallel bool) (*kgo.Client, error) {
 	if !k.Configured() {
 		return nil, fmt.Errorf("Kafka 未配置")
 	}
-	return kgo.NewClient(
+	opts := []kgo.Opt{
 		kgo.SeedBrokers(k.cfg.Brokers...),
 		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{
 			topic: {0: kgo.NewOffset().At(offset)},
 		}),
-		kgo.FetchMaxBytes(50<<20),
-		kgo.DialTimeout(3*time.Second),
-	)
+		kgo.FetchMaxBytes(50 << 20),
+		kgo.DialTimeout(3 * time.Second),
+	}
+	if parallel {
+		opts = append(opts, kgo.FetchMinBytes(512<<10), kgo.FetchMaxWait(20*time.Millisecond))
+	}
+	return kgo.NewClient(opts...)
 }
 
 // EarliestOffset 查询 topic 分区 0 当前最早可用 offset（判断消费位点是否已过期）。
@@ -351,14 +360,19 @@ func (k *KafkaService) RecordCommit(topic, taskID, targetID, group string, offse
 
 // RecordConsumed 记录消费端已提交进度（nextOffset 为下一条待消费 offset）。
 func (k *KafkaService) RecordConsumed(topic string, nextOffset int64, rows int, taskID, targetID, group string) {
+	k.recordConsumed(topic, nextOffset, rows, taskID, targetID, group, 1)
+}
+
+func (k *KafkaService) recordConsumed(topic string, nextOffset int64, rows int, taskID, targetID, group string, transactions int) {
 	if k == nil {
 		return
 	}
 	k.flowMu.Lock()
 	f := k.flowLocked(topic, taskID, targetID, group)
-	f.Consumed++
+	f.Consumed += int64(transactions)
 	f.ConsumedRows += int64(rows)
 	if nextOffset > f.ConsumedOffset {
+		f.ConsumedMessages += nextOffset - f.ConsumedOffset
 		f.ConsumedOffset = nextOffset
 	}
 	calcLag(f)

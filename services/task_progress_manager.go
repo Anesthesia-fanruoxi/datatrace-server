@@ -245,7 +245,9 @@ func (m *TaskProgressManager) StartTargetTable(taskID, targetID, tableKey string
 	if t, ok := tp.Tables[tableKey]; ok {
 		t.Status = "running"
 		t.TotalRows = totalRows
-		t.StartTime = time.Now()
+		if t.StartTime.IsZero() {
+			t.StartTime = time.Now()
+		}
 	}
 	tp.SyncedRows = recalcTargetSynced(tp)
 	m.publish(taskID)
@@ -261,6 +263,7 @@ func (m *TaskProgressManager) UpdateTargetTableProgress(taskID, targetID, tableK
 	}
 	if t, ok := tp.Tables[tableKey]; ok {
 		t.SyncedRows = syncedRows
+		t.TotalRows = max(t.TotalRows, syncedRows)
 	}
 	tp.SyncedRows = recalcTargetSynced(tp)
 	m.publish(taskID)

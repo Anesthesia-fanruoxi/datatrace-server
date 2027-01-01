@@ -10,6 +10,7 @@ type SyncMetricMinute struct {
 	Inserts   int64     `gorm:"not null;default:0" json:"inserts"`
 	Updates   int64     `gorm:"not null;default:0" json:"updates"`
 	Deletes   int64     `gorm:"column:deletes;not null;default:0" json:"deletes"`
+	Skipped   int64     `gorm:"not null;default:0"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
 

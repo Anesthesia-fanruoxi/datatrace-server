@@ -43,7 +43,11 @@ type rowGen struct {
 	pos int
 }
 
-func newRowGen(seed int64) *rowGen { return &rowGen{r: rand.New(rand.NewSource(seed))} }
+func newRowGen(seed int64) *rowGen {
+	g := &rowGen{r: rand.New(rand.NewSource(seed))}
+	g.pos = len(g.src)
+	return g
+}
 
 func (g *rowGen) nextByte() byte {
 	if g.pos >= len(g.src) {
@@ -434,7 +438,11 @@ func main() {
 	rows := flag.Int64("rows", 20_000_000, "每张表生成的行数")
 	batch := flag.Int("batch", 1000, "每批 INSERT 行数")
 	workers := flag.Int("workers", 4, "并发写入的表数量上限")
+	rebuild := flag.Bool("rebuild", false, "删除并重建 shop 的八张测试表，清空原有数据")
 	flag.Parse()
+	if !*rebuild || *batch < 1 || *rows > 2147483647 {
+		log.Fatal("重建会清空原表，需指定 -rebuild，且 batch 必须为正，rows 不得超过 INT 上限")
+	}
 	if *rows < 1 {
 		log.Fatalf("-rows 必须大于 0")
 	}

@@ -10,10 +10,14 @@ import (
 
 // MySQLWriter 批量写入器
 type MySQLWriter struct {
-	db         *sql.DB
-	tx         *sql.Tx
-	skip       bool
-	appendMode bool
+	loadData               bool
+	directDrop             bool
+	stages                 fullStages
+	biDatabase, biSourceID string
+	db                     *sql.DB
+	tx                     *sql.Tx
+	skip                   bool
+	appendMode             bool
 }
 
 // NewMySQLWriter 创建写入器
@@ -122,4 +126,57 @@ func (w *MySQLWriter) TableExists(ctx context.Context, database, table string) (
 		return false, err
 	}
 	return count > 0, nil
+}
+
+// insertBatch belongs to one table worker and one transaction. database/sql
+// closes prepared statements at commit or rollback. Keep only the common
+// batch shape and reuse the argument storage for partial batches as well.
+type insertBatch struct {
+	stmt *sql.Stmt
+	args []any
+}
+
+func (b *insertBatch) exec(ctx context.Context, tx *sql.Tx, database, table string, columns []string, rows [][]any, size int) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	if len(columns) == 0 || len(rows) > size || size > min(10000, 65535/len(columns)) {
+		return fmt.Errorf("无效的全量写入批次")
+	}
+	n := len(columns) * len(rows)
+	if cap(b.args) < n {
+		b.args = make([]any, n)
+	}
+	args := b.args[:n]
+	defer clear(args)
+	for i, row := range rows {
+		if len(row) != len(columns) {
+			return fmt.Errorf("第 %d 行列数不匹配", i+1)
+		}
+		copy(args[i*len(columns):], row)
+	}
+	var res sql.Result
+	var err error
+	if b.stmt == nil || len(rows) != size {
+		tuple := "(" + strings.Repeat("?,", len(columns)-1) + "?)"
+		query := "INSERT INTO " + qualified(database, table) + " (" + quoteColumns(columns) + ") VALUES " + strings.Repeat(tuple+",", len(rows)-1) + tuple
+		if len(rows) == size {
+			b.stmt, err = tx.PrepareContext(ctx, query)
+			if err != nil {
+				return fmt.Errorf("预编译批量写入失败: %w", err)
+			}
+		} else {
+			res, err = tx.ExecContext(ctx, query, args...)
+		}
+	}
+	if len(rows) == size {
+		res, err = b.stmt.ExecContext(ctx, args...)
+	}
+	if err != nil {
+		return fmt.Errorf("批量插入失败: %w", err)
+	}
+	if count, err := res.RowsAffected(); err != nil || count != int64(len(rows)) {
+		return fmt.Errorf("批次写入行数不匹配，期望 %d，实际 %d", len(rows), count)
+	}
+	return nil
 }

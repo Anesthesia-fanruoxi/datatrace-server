@@ -221,8 +221,21 @@ func TestMySQLSync(t *testing.T) {
 			t.Fatalf("%s got %s want %s", q, got, want)
 		}
 	}
-	for _, mode := range []string{"drop", "truncate", "delete"} {
+	for _, mode := range []string{"drop", "direct", "truncate", "delete"} {
 		cfg.SyncConfig.TableExistsStrategy = mode
+		cfg.SyncConfig.DirectDrop = mode == "direct"
+		if cfg.SyncConfig.DirectDrop {
+			cfg.SyncConfig.TableExistsStrategy = "drop"
+			if os.Getenv("DATATRACE_STRESS") != "1" {
+				cfg.Runtime.BatchSize = 1
+			}
+			exec(dbs[1], "INSERT INTO "+a+" VALUES (99,999)")
+		} else if mode == "truncate" {
+			cfg.Runtime.BatchSize = 2
+			if os.Getenv("DATATRACE_STRESS") == "1" {
+				cfg.Runtime.BatchSize = 1024
+			}
+		}
 		save(mode)
 		must(full.StartFullSync(ctx, mode, dsns[0], targets))
 		expect(2, "SELECT COUNT(*) FROM "+b, "5")
@@ -233,6 +246,12 @@ func TestMySQLSync(t *testing.T) {
 		}
 		stats := pm.performance(mode).snapshot()
 		want := pm.GetProgress(mode).SyncedRows
+		if mode == "direct" {
+			expect(1, "SELECT COUNT(*) FROM "+a+" WHERE id=99", "0")
+			if stats.Staged != 0 {
+				t.Fatal(stats)
+			}
+		}
 		if stats == nil || stats.Readers != 3 || stats.ReadRows != want || stats.Written != want || stats.Committed != want || stats.ReadBytes == 0 || stats.ReadBytes != stats.WriteBytes || stats.ReadMS <= 0 || stats.WriteMS <= 0 || stats.VerifyMS <= 0 || stats.CommitMS <= 0 {
 			t.Fatalf("unexpected performance counters for %d rows: %+v", want, stats)
 		}
@@ -548,6 +567,16 @@ func TestCanceledSnapshotWait(t *testing.T) {
 	cancel()
 	r := MySQLReader{snapshot: &readSnapshot{pool: make(chan *sql.Tx)}}
 	if _, err := r.GetRowCount(ctx, "test", "test"); err != context.Canceled {
+		t.Fatal(err)
+	}
+}
+
+func TestFullReaderCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	reader := &MySQLReader{snapshot: &readSnapshot{pool: make(chan *sql.Tx)}}
+	_, err := reader.scanFull(ctx, "unused", nil, nil, []string{"v"}, 1, func([][]any) error { t.Fatal("unexpected write"); return nil })
+	if err != context.Canceled {
 		t.Fatal(err)
 	}
 }

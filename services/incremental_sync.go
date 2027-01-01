@@ -15,6 +15,7 @@ import (
 
 // Shared dependencies are immutable. All per-task state belongs to Start.
 type IncrementalSync struct {
+	pipelines      sync.Map // *pipelineMeter -> *replicaTarget, only while consuming
 	live           sync.Map
 	db             *gorm.DB
 	eventBus       *EventBus
@@ -76,7 +77,7 @@ func (s *IncrementalSync) Start(ctx context.Context, id string, cfg *TaskConfig,
 	if resume && task.CheckpointPlan != version {
 		return fmt.Errorf("源库或映射已变更，旧断点不适用，请先执行全量任务建立新基线")
 	}
-	run := &syncRun{svc: s, stats: IncrementalStats{TaskID: id}}
+	run := &syncRun{sourceID: task.SourceID, svc: s, stats: IncrementalStats{TaskID: id}}
 	var sinks []*replicaTarget
 	var groups []checkpointGroup
 	if resume && task.CheckpointGroups != "" {
@@ -140,6 +141,9 @@ func (s *IncrementalSync) Start(ctx context.Context, id string, cfg *TaskConfig,
 			var engine string
 			if err = db.QueryRowContext(ctx, "SELECT ENGINE FROM information_schema.tables WHERE TABLE_SCHEMA=? AND TABLE_NAME=?", name, checkpointTable).Scan(&engine); err != nil || engine != "InnoDB" {
 				return fmt.Errorf("无法确认目标断点表使用 InnoDB")
+			}
+			if err = s.metrics.analytics().prepare(ctx, db, target.ID, name); err != nil {
+				return fmt.Errorf("初始化 BI 事务表失败: %w", err)
 			}
 			sinks = append(sinks, t)
 		}

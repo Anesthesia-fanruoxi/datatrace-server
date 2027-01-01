@@ -77,10 +77,14 @@ GET    /:id/step-status   # 步骤状态
 | `/api/v1/system/middleware` | 管理库、VictoriaLogs、数据源、Kafka、增量分组和日志状态 |
 | `/api/v1/system/kafka` | Kafka 状态、flows 位点/积压与最近消息（每 2 秒刷新） |
 | `/api/v1/system/logs` | 按 task_id、source_id、target_id、database、table_name、kind、level、q 过滤，from 和 to 为毫秒时间戳，limit 指定条数 |
-| `/api/v1/metrics/write-stats` | 通过 VictoriaMetrics 查询写入操作 BI 统计（INSERT/UPDATE/DELETE 累计、近 1 分钟速率、分表明细） |
+| `/api/v1/metrics/write-stats` | 内置目标库统计（今日新增、修改、删除、跳过行数，最近 5 个完整分钟平均速率及分表明细） |
 
 路由见 [router.go](routers/router.go) 和 [system.go](routers/system.go)。历史日志按 VictoriaLogs 保留策略过期。
 
 ## 📄 License
 
 MIT License
+
+## 数据分析 BI
+
+前端入口 `/bi`，接口前缀 `/api/v1/bi`。部署、统计口径及修复流程见 [内置 BI 分析中心](docs/middleware-dev.md#内置-bi-分析中心)。

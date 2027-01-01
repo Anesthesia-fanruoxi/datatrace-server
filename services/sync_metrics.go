@@ -18,9 +18,38 @@ type SyncVolumePoint struct {
 }
 
 type opCounts struct {
-	Insert int64
-	Update int64
-	Delete int64
+	Bytes   int64
+	Insert  int64
+	Update  int64
+	Delete  int64
+	Skipped int64
+}
+
+type transactionOps map[string]opCounts
+
+func (ops transactionOps) record(r route, action string) {
+	key := TableKey(r.db, r.table)
+	c := ops[key]
+	switch action {
+	case "insert":
+		c.Insert++
+	case "update":
+		c.Update++
+	case "delete":
+		c.Delete++
+	}
+	ops[key] = c
+}
+
+func (ops transactionOps) finish(m *SyncMetrics, skipped error) {
+	if skipped != nil {
+		for table, c := range ops {
+			ops[table] = opCounts{Skipped: c.total()}
+		}
+	}
+	if len(ops) > 0 {
+		m.AddOps(ops)
+	}
 }
 
 func (c opCounts) total() int64 {
@@ -39,6 +68,7 @@ func (b *minuteBucket) add(table string, delta opCounts) {
 	current.Insert += delta.Insert
 	current.Update += delta.Update
 	current.Delete += delta.Delete
+	current.Skipped += delta.Skipped
 	b.tables[table] = current
 }
 
@@ -56,8 +86,9 @@ type metricKey struct {
 }
 
 // SyncMetrics 系统内置同步指标：按分钟、目标表累计已提交的 INSERT/UPDATE/DELETE。
-// 管理库可用时定期持久化并在启动时恢复，短时间内重启不会丢失统计。
+// 管理库可用时定期持久化并在启动时恢复，异常退出可能丢失尚未刷盘的统计。
 type SyncMetrics struct {
+	bi *BI
 	db *gorm.DB
 
 	mu      sync.Mutex
@@ -90,7 +121,7 @@ func (m *SyncMetrics) loadRecent() {
 		return
 	}
 	now := time.Now()
-	cutoff := now.Add(-48 * time.Hour).Unix() / 60
+	cutoff := now.Add(-48*time.Hour).Unix() / 60
 	var rows []models.SyncMetricMinute
 	if err := m.db.Where("bucket >= ?", cutoff).Find(&rows).Error; err != nil {
 		log.Printf("加载同步指标失败: %v", err)
@@ -101,7 +132,7 @@ func (m *SyncMetrics) loadRecent() {
 				bucket = &minuteBucket{}
 				m.minutes[row.Bucket] = bucket
 			}
-			bucket.add(row.Table, opCounts{Insert: row.Inserts, Update: row.Updates, Delete: row.Deletes})
+			bucket.add(row.Table, opCounts{Insert: row.Inserts, Update: row.Updates, Delete: row.Deletes, Skipped: row.Skipped})
 		}
 	}
 	// 保留 31 天明细，避免表无限增长。
@@ -149,12 +180,12 @@ func (m *SyncMetrics) flush() {
 
 	err := m.db.Transaction(func(tx *gorm.DB) error {
 		for key, c := range batch {
-			if c.total() == 0 {
+			if c.total()+c.Skipped == 0 {
 				continue
 			}
 			if err := tx.Exec(
-				"INSERT INTO sync_metric_minutes (bucket, table_name, inserts, updates, deletes, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE inserts = inserts + VALUES(inserts), updates = updates + VALUES(updates), deletes = deletes + VALUES(deletes), updated_at = VALUES(updated_at)",
-				key.Bucket, key.Table, c.Insert, c.Update, c.Delete, time.Now(),
+				"INSERT INTO sync_metric_minutes (bucket, table_name, inserts, updates, deletes, skipped, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE inserts = inserts + VALUES(inserts), updates = updates + VALUES(updates), deletes = deletes + VALUES(deletes), skipped = skipped + VALUES(skipped), updated_at = VALUES(updated_at)",
+				key.Bucket, key.Table, c.Insert, c.Update, c.Delete, c.Skipped, time.Now(),
 			).Error; err != nil {
 				return err
 			}
@@ -169,6 +200,7 @@ func (m *SyncMetrics) flush() {
 			current.Insert += c.Insert
 			current.Update += c.Update
 			current.Delete += c.Delete
+			current.Skipped += c.Skipped
 			m.pending[key] = current
 		}
 		m.mu.Unlock()
@@ -200,19 +232,23 @@ func (m *SyncMetrics) AddOps(ops map[string]opCounts) {
 		m.minutes[bucket] = target
 	}
 	for table, delta := range ops {
-		if table == "" || delta.total() <= 0 {
+		if table == "" || delta.total()+delta.Skipped <= 0 {
 			continue
 		}
 		target.add(table, delta)
+		if m.db == nil {
+			continue
+		}
 		key := metricKey{Bucket: bucket, Table: table}
 		pending := m.pending[key]
 		pending.Insert += delta.Insert
 		pending.Update += delta.Update
 		pending.Delete += delta.Delete
+		pending.Skipped += delta.Skipped
 		m.pending[key] = pending
 	}
 	if len(m.minutes) > 4*24*60 {
-		cutoff := now.Add(-48 * time.Hour).Unix() / 60
+		cutoff := now.Add(-48*time.Hour).Unix() / 60
 		for k := range m.minutes {
 			if k < cutoff {
 				delete(m.minutes, k)
@@ -228,14 +264,6 @@ func (m *SyncMetrics) AddInsert(table string, rows int64) {
 		return
 	}
 	m.AddOps(map[string]opCounts{table: {Insert: rows}})
-}
-
-// AddRows 兼容旧调用：未指定表时按插入行数记录。
-func (m *SyncMetrics) AddRows(rows int64) {
-	if m == nil || rows <= 0 {
-		return
-	}
-	m.AddOps(map[string]opCounts{"": {Insert: rows}})
 }
 
 // Snapshot 返回今日同步行数、昨日同步行数、近 24 小时逐小时序列与每分钟峰值。
@@ -277,7 +305,7 @@ func (m *SyncMetrics) Snapshot(now time.Time) (today, yesterday int64, points []
 		}
 	}
 	// 清理超过 48 小时的数据（覆盖昨日全天与近 24 小时）。
-	cutoff := now.Add(-48 * time.Hour).Unix() / 60
+	cutoff := now.Add(-48*time.Hour).Unix() / 60
 	for key := range m.minutes {
 		if key < cutoff {
 			delete(m.minutes, key)
@@ -291,7 +319,7 @@ func (m *SyncMetrics) Snapshot(now time.Time) (today, yesterday int64, points []
 // 全部来自系统管理库持久化的同步提交指标，不依赖外部监控服务。
 func (m *SyncMetrics) WriteStats(now time.Time) *WriteStats {
 	result := &WriteStats{
-		Available:   true,
+		Available:   m != nil,
 		Source:      "内置统计（管理库持久化）",
 		GeneratedAt: now.Format("2006-01-02 15:04:05"),
 		Tables:      []TableWriteStats{},
@@ -302,7 +330,7 @@ func (m *SyncMetrics) WriteStats(now time.Time) *WriteStats {
 
 	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	tomorrowStart := todayStart.AddDate(0, 0, 1)
-	rateStart := now.Add(-5 * time.Minute).Unix() / 60
+	rateStart := now.Add(-5*time.Minute).Unix() / 60
 	nowMinute := now.Unix() / 60
 	tables := make(map[string]*TableWriteStats)
 	var rateCounts opCounts
@@ -323,9 +351,10 @@ func (m *SyncMetrics) WriteStats(now time.Time) *WriteStats {
 				result.Totals.Insert += ops.Insert
 				result.Totals.Update += ops.Update
 				result.Totals.Delete += ops.Delete
+				result.Totals.Skipped += ops.Skipped
 			}
 		}
-		if key >= rateStart && key <= nowMinute {
+		if key >= rateStart && key < nowMinute {
 			for _, ops := range bucket.tables {
 				rateCounts.Insert += ops.Insert
 				rateCounts.Update += ops.Update

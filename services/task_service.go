@@ -112,6 +112,8 @@ type TableMapping struct {
 
 // SyncConfig 同步策略配置
 type SyncConfig struct {
+	LoadData            bool   `json:"load_data,omitempty"`
+	DirectDrop          bool   `json:"direct_drop,omitempty"` // DROP 正式表后直接分批写入
 	ErrorStrategy       string `json:"error_strategy"`        // stop/skip
 	TableExistsStrategy string `json:"table_exists_strategy"` // drop/truncate/delete/append/structure_only
 	SyncStructureOnly   bool   `json:"sync_structure_only"`

@@ -187,9 +187,40 @@ func (s *SyncInitializer) InitAllTargets(ctx context.Context, config *TaskConfig
 	if len(buildOrder) != len(allTbls) {
 		return fmt.Errorf("无法解析全部表依赖")
 	}
+	if stages := s.writer.stages; stages != nil && strategy == "drop" {
+		linked := map[string]bool{}
+		for _, dep := range ddlDeps {
+			linked[dep.child] = true
+			linked[dep.parent] = true
+		}
+		for _, key := range buildOrder {
+			info := tblMap[key]
+			ddl := ddlMap[key]
+			if linked[key] || !strings.Contains(ddl, "ENGINE=InnoDB") || strings.Contains(ddl, "CONSTRAINT ") {
+				continue
+			}
+			exists, err := checkDestination(ctx, targetDB, info.TargetDB, info.TargetTable)
+			if err != nil {
+				return err
+			}
+			private := "_dt_full_" + privateID()
+			prefix := "CREATE TABLE " + qualified(info.TargetDB, info.TargetTable) + " ("
+			if !strings.HasPrefix(ddl, prefix) {
+				return fmt.Errorf("无法创建暂存表 %s", key)
+			}
+			if err := s.writer.ExecDDL(ctx, "CREATE TABLE "+qualified(info.TargetDB, private)+" ("+strings.TrimPrefix(ddl, prefix)); err != nil {
+				return err
+			}
+			stages[key] = &fullStage{info.TargetDB, info.TargetTable, private, exists}
+			s.publishLog(taskID, "initialize", fmt.Sprintf("%s 采用暂存表 %s，校验后切换", key, private))
+		}
+	}
 	if strategy == "drop" || strategy == "structure_only" || strategy == "delete" {
 		for i := len(buildOrder) - 1; i >= 0; i-- {
 			key := buildOrder[i]
+			if s.writer.stages[key] != nil {
+				continue
+			}
 			info, ok := tblMap[key]
 			if !ok {
 				continue
@@ -217,6 +248,9 @@ func (s *SyncInitializer) InitAllTargets(ctx context.Context, config *TaskConfig
 	}
 
 	for _, key := range buildOrder {
+		if s.writer.stages[key] != nil {
+			continue
+		}
 		info, ok := tblMap[key]
 		if !ok {
 			continue

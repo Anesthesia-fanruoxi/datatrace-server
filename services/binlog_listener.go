@@ -14,17 +14,20 @@ import (
 // Each target owns a synchronous listener. Backpressure reaches the binlog reader;
 // no in-memory queue can acknowledge an uncommitted event.
 type BinlogListener struct {
+	applyStart time.Time
 	canal.DummyEventHandler
-	ctx     context.Context
-	sink    *replicaTarget
-	tx      *sql.Tx
-	rows    int64
-	bytes   int64
-	skip    error
-	changed bool
-	ddl     bool
-	xid     bool
-	last    time.Time
+	ctx      context.Context
+	sink     *replicaTarget
+	tx       *sql.Tx
+	ops      transactionOps
+	rows     int64
+	bytes    int64
+	skip     error
+	changed  bool
+	ddlTable string
+	ddl      bool
+	xid      bool
+	last     time.Time
 }
 
 func valueBytes(v any) int64 {
@@ -110,6 +113,9 @@ func (l *BinlogListener) OnRow(e *canal.RowsEvent) error {
 	if err := l.ctx.Err(); err != nil {
 		return err
 	}
+	if l.applyStart.IsZero() {
+		l.applyStart = s.pipe.begin(apply)
+	}
 	if l.tx == nil && l.skip == nil {
 		tx, err := s.db.BeginTx(l.ctx, nil)
 		if err != nil {
@@ -131,8 +137,17 @@ func (l *BinlogListener) OnRow(e *canal.RowsEvent) error {
 	// One bounded batch per binlog row event, never across statements or XIDs.
 	var names []string
 	var batch [][]any
+	decodeStart := time.Now()
+	var sqlTime time.Duration
+	before := l.rows
 	err := decodeRows(e, r, func(ev *BinlogEvent) error {
 		l.rows++
+		if l.ops == nil {
+			l.ops = make(transactionOps)
+		}
+		l.ops.record(r, ev.Type)
+		l.ops.payload(r, ev)
+		s.run.svc.metrics.analytics().read(s.task, s.id, 1)
 		l.bytes += rowBytes(ev.Data)
 		if l.skip != nil {
 			return nil
@@ -149,8 +164,12 @@ func (l *BinlogListener) OnRow(e *canal.RowsEvent) error {
 			return nil
 		}
 		h := EventSQLHandler{l.tx, l.ctx}
-		return handle(h.ApplyEvent(ev, r.db, r.table))
+		start := time.Now()
+		err := handle(h.ApplyEvent(ev, r.db, r.table))
+		sqlTime += time.Since(start)
+		return err
 	})
+	s.pipe.end(capture, decodeStart.Add(sqlTime), l.rows-before, 1, err)
 	if err != nil {
 		return err
 	}
@@ -201,13 +220,28 @@ func (l *BinlogListener) OnPosSynced(header *replication.EventHeader, p mysql.Po
 	if err := l.sink.save(l.ctx, l.tx, p, g); err != nil {
 		return err
 	}
-	if err := l.tx.Commit(); err != nil {
+	if err := l.sink.stageBI(l.ctx, l.tx, l.ops, l.skip, l.ddlTable, 1); err != nil {
 		return err
+	}
+	start := time.Now()
+	commitStart := l.sink.pipe.begin(commit)
+	err := l.tx.Commit()
+	l.sink.pipe.end(commit, commitStart, 0, 0, err)
+	if err != nil {
+		return err
+	}
+	if !l.applyStart.IsZero() {
+		l.sink.pipe.end(apply, l.applyStart, l.rows, 0, l.skip)
+		l.applyStart = time.Time{}
 	}
 	l.tx = nil
 	l.last = time.Now()
 	l.sink.observe(p)
 	l.sink.report(l.ctx, p, l.rows, l.bytes, l.skip)
+	l.sink.measure(l.ops, l.skip, start, header.Timestamp, 1)
+	l.ddlTable = ""
+	l.ops.finish(l.sink.run.svc.metrics, l.skip)
+	l.ops = nil
 	l.rows = 0
 	l.bytes = 0
 	l.skip = nil

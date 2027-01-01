@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
 
 	"time"
 
@@ -16,6 +17,7 @@ import (
 
 // AppContainer 依赖注入容器，管理所有 Service 生命周期
 type AppContainer struct {
+	BI     *services.BI
 	Config *config.Config
 
 	// Infrastructure
@@ -38,12 +40,11 @@ type AppContainer struct {
 	TaskControlSvc  *services.TaskControlService
 	HealthCheckSvc  *services.HealthCheckService
 
-	SystemLogs      *services.SystemLogs
-	TableStatusSvc  *services.TaskTableStatusService
-	OverviewSvc     *services.OverviewService
-	Kafka           *services.KafkaService
-	SyncMetrics     *services.SyncMetrics
-	WriteMetricsSvc *services.WriteMetricsService
+	SystemLogs     *services.SystemLogs
+	TableStatusSvc *services.TaskTableStatusService
+	OverviewSvc    *services.OverviewService
+	Kafka          *services.KafkaService
+	SyncMetrics    *services.SyncMetrics
 }
 
 // NewAppContainer 创建并初始化 AppContainer
@@ -81,6 +82,15 @@ func NewAppContainer(cfg *config.Config, db *gorm.DB, logs *services.SystemLogs)
 
 	// 6. 初始化 Services
 	app.initServices()
+	vm := os.Getenv("DATATRACE_VM_URL")
+	if vm == "" {
+		vm = cfg.VMURL
+	}
+	bi, err := services.NewBI(app.TaskControlSvc, app.SyncMetrics, vm)
+	if err != nil {
+		return nil, err
+	}
+	app.BI = bi
 
 	// 7. 注册 EventBus → SSEHub 桥接
 	app.registerBridges()
@@ -96,6 +106,7 @@ func (app *AppContainer) migrateDB() error {
 		&models.SyncTask{},
 		&models.TaskTargetSource{},
 		&models.CdcProducerState{},
+		&models.SyncMetricMinute{},
 	)
 }
 
@@ -108,8 +119,8 @@ func (app *AppContainer) initServices() {
 	// 表状态服务（进程内缓存存储）
 	app.TableStatusSvc = services.NewTaskTableStatusService(app.Cache, app.EventBus)
 
-	// 同步量统计（进程内，用于概览页今日同步量与近 24 小时趋势）
-	app.SyncMetrics = services.NewSyncMetrics()
+	// 同步量统计（按分钟汇总到管理库）
+	app.SyncMetrics = services.NewSyncMetrics(app.DB)
 
 	// 同步引擎相关
 	app.ProgressMgr = services.NewTaskProgressManager(app.EventBus)
@@ -133,9 +144,6 @@ func (app *AppContainer) initServices() {
 
 	// 概览聚合服务（依赖 TaskSvc / DataSourceSvc / HealthCheckSvc / SyncMetrics）
 	app.OverviewSvc = services.NewOverviewService(app.TaskSvc, app.DataSourceSvc, app.HealthCheckSvc, app.SyncMetrics)
-
-	// 写入指标（VictoriaMetrics 采集 loadgen 的 INSERT/UPDATE/DELETE 统计）
-	app.WriteMetricsSvc = services.NewWriteMetricsService(app.Config.Metrics.VMURL)
 }
 
 // registerBridges 注册 EventBus → SSEHub 桥接
@@ -264,6 +272,7 @@ func (app *AppContainer) enrichTaskDetail(taskID string, m map[string]interface{
 
 // Start 启动应用
 func (app *AppContainer) Start() error {
+	app.BI.Start()
 	// 启动 Kafka 可用性探测（可选插件，不可用时增量自动降级直连）
 	if app.Kafka != nil {
 		app.Kafka.Start()
@@ -296,6 +305,9 @@ func (app *AppContainer) Shutdown() error {
 	if app.ExecMgr != nil {
 		app.ExecMgr.ShutdownAll()
 	}
+
+	app.BI.Close()
+	app.SyncMetrics.Close()
 
 	// 关闭 CacheStore
 	if err := app.Cache.Close(); err != nil {

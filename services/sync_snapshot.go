@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"runtime"
@@ -21,6 +22,7 @@ type querySource interface {
 
 // Each checked-out transaction has exactly one active result set.
 type readSnapshot struct {
+	note string
 	pool chan *sql.Tx
 	all  []*sql.Tx
 	pos  mysql.Position
@@ -102,12 +104,12 @@ func openSnapshot(ctx context.Context, db *sql.DB, mappings []DatabaseMapping, i
 			return nil, err
 		}
 		if incremental {
-			after, _, err := sourcePosition(ctx, db)
+			after, endGTID, err := sourcePosition(ctx, db)
 			if err != nil {
 				tx.Rollback()
 				return nil, err
 			}
-			if before != after {
+			if before != after || g != endGTID {
 				tx.Rollback()
 				select {
 				case <-ctx.Done():
@@ -121,80 +123,28 @@ func openSnapshot(ctx context.Context, db *sql.DB, mappings []DatabaseMapping, i
 	}
 	return nil, fmt.Errorf("源库持续写入，未取得一致快照，请在低峰期重试")
 }
-func (r *MySQLReader) stream(ctx context.Context, db, table string, cols []string, size int, write func([][]any) error) error {
-	conn, done, err := r.dataSource(ctx)
-	if err != nil {
-		return err
-	}
-	defer done()
-	start := time.Now()
-	defer func() { r.perf.update(func(d *SyncPerformance) { d.ReadMS += ms(start); d.Reads++ }) }()
-	flush := func(rows [][]any) error {
-		r.perf.update(func(d *SyncPerformance) { d.ReadMS += ms(start) })
-		r.perf.batch(rows, true)
-		err := write(rows)
-		start = time.Now()
-		return err
-	}
-	rows, err := conn.QueryContext(ctx, "SELECT "+quoteColumns(cols)+" FROM "+qualified(db, table))
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	batch := make([][]any, 0, size)
-	for rows.Next() {
-		row := make([]any, len(cols))
-		args := make([]any, len(cols))
-		for i := range args {
-			args[i] = &row[i]
-		}
-		if err := rows.Scan(args...); err != nil {
-			return err
-		}
-		batch = append(batch, row)
-		if len(batch) == size {
-			if err := flush(batch); err != nil {
-				return err
-			}
-			batch = batch[:0]
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if len(batch) > 0 {
-		return flush(batch)
-	}
-	return nil
-}
 
 // Compare two order-independent aggregates. NULL and empty bytes are distinct.
 // This is an accidental-corruption check, not a proof of equality.
 type tableDigest struct {
-	sum uint64
-	xor uint64
+	count int64
+	sum   uint64
+	xor   uint64
 }
 
-func digest(ctx context.Context, q querySource, db, table string, cols []string) (tableDigest, error) {
-	var d tableDigest
+func rowChecksum(cols []string) string {
 	parts := make([]string, len(cols))
 	for i, col := range cols {
 		parts[i] = "COALESCE(HEX(CAST(" + ident(col) + " AS BINARY)), 'N')"
 	}
-	expr := "CRC32(CONCAT_WS(':'," + strings.Join(parts, ",") + "))"
-	err := q.QueryRowContext(ctx, "SELECT COALESCE(SUM(h),0),BIT_XOR(h) FROM (SELECT "+expr+" AS h FROM "+qualified(db, table)+") AS hashes").Scan(&d.sum, &d.xor)
+	return "CRC32(CONCAT_WS(':'," + strings.Join(parts, ",") + "))"
+}
+func digest(ctx context.Context, q querySource, db, table string, cols []string, where string) (tableDigest, error) {
+	var d tableDigest
+	expr := rowChecksum(cols)
+	err := q.QueryRowContext(ctx, "SELECT COUNT(*),COALESCE(SUM(h),0),BIT_XOR(h) FROM (SELECT "+expr+" AS h FROM "+qualified(db, table)+where+") AS hashes").Scan(&d.count, &d.sum, &d.xor)
 	return d, err
 }
-func (r *MySQLReader) digest(ctx context.Context, db, table string, cols []string) (tableDigest, error) {
-	q, release, err := r.dataSource(ctx)
-	if err != nil {
-		return tableDigest{}, err
-	}
-	defer release()
-	defer r.perf.verify(time.Now())
-	return digest(ctx, q, db, table, cols)
-}
-
 func newSnapshot(txs []*sql.Tx, p mysql.Position, g string) *readSnapshot {
 	s := &readSnapshot{all: txs, pool: make(chan *sql.Tx, len(txs)), pos: p, gtid: g}
 	for _, tx := range txs {
@@ -222,29 +172,65 @@ func openFullSnapshot(ctx context.Context, db *sql.DB, m []DatabaseMapping, incr
 			first = qualified(d.SourceDB, d.Tables[0].SourceTable)
 		}
 	}
-	n = min(n, workers, 4)
-	if limit := db.Stats().MaxOpenConnections; limit > 0 {
-		n = min(n, limit-1)
+	if n == 0 {
+		return nil, fmt.Errorf("未选择同步表")
 	}
-	if n > 1 {
-		if s := alignedViews(ctx, db, first, n); s != nil {
-			return s, nil
+	// A single large table can use multiple views for integer key ranges.
+	n = min(workers, 32)
+	if limit := db.Stats().MaxOpenConnections; limit > 0 {
+		if limit == 1 && incr {
+			return nil, fmt.Errorf("增量一致快照至少需要两个源库连接")
+		}
+		n = max(1, min(n, limit-1))
+	}
+	var reason string
+	if n < min(workers, 32) {
+		reason = fmt.Sprintf("源连接池限制，快照连接数调整到 %d", n)
+	}
+	for width := n; width > 1; width /= 2 {
+		for attempt := 1; attempt <= 3; attempt++ {
+			snap, err := alignedViews(ctx, db, first, width)
+			if err == nil {
+				snap.note = reason
+				return snap, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			reason += fmt.Sprintf(" %d 路快照第 %d 次未对齐: %v", width, attempt, err)
+			if !errors.Is(err, errSnapshotMoved) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Duration(attempt) * 20 * time.Millisecond):
+			}
 		}
 	}
-	return openSnapshot(ctx, db, m, incr)
+	snap, err := openSnapshot(ctx, db, m, incr)
+	if snap != nil {
+		snap.note = reason
+	}
+	return snap, err
 }
+
+var errSnapshotMoved = errors.New("创建读视图期间 Binlog 位点变化")
 
 // Establish all InnoDB views inside one unchanged binlog interval.
 // Pin the position queries to one connection and reject mixed server UUIDs.
-func alignedViews(ctx context.Context, db *sql.DB, first string, n int) (out *readSnapshot) {
+func alignedViews(ctx context.Context, db *sql.DB, first string, n int) (out *readSnapshot, err error) {
 	control, err := db.Conn(ctx)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer control.Close()
 	var uuid string
-	if control.QueryRowContext(ctx, "SELECT @@server_uuid").Scan(&uuid) != nil || uuid == "" {
-		return nil
+	if err = control.QueryRowContext(ctx, "SELECT @@server_uuid").Scan(&uuid); err != nil {
+		return nil, err
+	}
+	if uuid == "" {
+		return nil, fmt.Errorf("源实例 UUID 为空")
 	}
 	txs := make([]*sql.Tx, n)
 	defer func() {
@@ -257,7 +243,7 @@ func alignedViews(ctx context.Context, db *sql.DB, first string, n int) (out *re
 		}
 	}()
 	var wg sync.WaitGroup
-	parallel := func(f func(int) error) bool {
+	parallel := func(f func(int) error) error {
 		errs := make([]error, n)
 		for i := range txs {
 			wg.Add(1)
@@ -266,12 +252,12 @@ func alignedViews(ctx context.Context, db *sql.DB, first string, n int) (out *re
 		wg.Wait()
 		for _, e := range errs {
 			if e != nil {
-				return false
+				return e
 			}
 		}
-		return true
+		return nil
 	}
-	if !parallel(func(i int) error {
+	if err = parallel(func(i int) error {
 		tx, e := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 		if e != nil {
 			return e
@@ -285,26 +271,32 @@ func alignedViews(ctx context.Context, db *sql.DB, first string, n int) (out *re
 			return fmt.Errorf("快照连接来自不同实例")
 		}
 		return nil
-	}) {
-		return nil
+	}); err != nil {
+		return nil, err
 	}
 	p, g, e := sourcePosition(ctx, control)
-	if e != nil || p.Name == "" {
-		return nil
+	if e != nil {
+		return nil, e
 	}
-	if !parallel(func(i int) error {
+	if p.Name == "" {
+		return nil, fmt.Errorf("缺少 Binlog 文件名")
+	}
+	if err = parallel(func(i int) error {
 		var one int
 		e := txs[i].QueryRowContext(ctx, "SELECT 1 FROM "+first+" LIMIT 1").Scan(&one)
 		if e == sql.ErrNoRows {
 			return nil
 		}
 		return e
-	}) {
-		return nil
+	}); err != nil {
+		return nil, err
 	}
 	after, gtid, e := sourcePosition(ctx, control)
-	if e != nil || p != after || g != gtid {
-		return nil
+	if e != nil {
+		return nil, e
 	}
-	return newSnapshot(txs, p, g)
+	if p != after || g != gtid {
+		return nil, errSnapshotMoved
+	}
+	return newSnapshot(txs, p, g), nil
 }

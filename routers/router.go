@@ -55,13 +55,14 @@ func SetupRouter(application *app.AppContainer) *gin.Engine {
 	// API 路由组
 	v1 := r.Group("/api/v1")
 	registerSystem(v1, application)
+	registerBI(r, v1.Group("/bi"), application.BI)
 
 	// 概览页聚合接口（一次返回全部数据）
 	overviewAPI := api.NewOverviewAPI(application.OverviewSvc)
 	v1.GET("/overview", overviewAPI.GetOverview)
 
-	// 写入操作统计（VictoriaMetrics 驱动 BI 面板）
-	metricsAPI := api.NewMetricsAPI(application.WriteMetricsSvc)
+	// 写入操作统计（目标库提交统计）
+	metricsAPI := api.NewMetricsAPI(application.SyncMetrics)
 	v1.GET("/metrics/write-stats", metricsAPI.GetWriteStats)
 
 	// 凭据管理
@@ -129,7 +130,7 @@ func SetupRouter(application *app.AppContainer) *gin.Engine {
 	// Only the distribution image contains a built Vue application.
 	if _, err := os.Stat("web/index.html"); err == nil {
 		r.Static("/assets", "web/assets")
-		for _, route := range []string{"/", "/overview", "/datasources", "/credentials", "/taskconfig", "/taskmonitor", "/system/middleware", "/system/logs"} {
+		for _, route := range []string{"/", "/bi", "/overview", "/datasources", "/credentials", "/taskconfig", "/taskmonitor", "/system/middleware", "/system/logs"} {
 			r.StaticFile(route, "web/index.html")
 		}
 	}

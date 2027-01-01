@@ -79,6 +79,7 @@ type liveTask struct {
 }
 
 func (l *liveTask) launch(t *replicaTarget) {
+	t.pipe = &pipelineMeter{mode: "direct", started: time.Now()}
 	l.run.mu.Lock()
 	if l.run.groups == nil {
 		l.run.groups = map[string]GroupStats{}
@@ -231,6 +232,7 @@ func (l *liveTask) preflight(cfg *TaskConfig, targets []TargetInfo) (int, error)
 type stagedGroup struct {
 	sink      *replicaTarget
 	renames   []string
+	counts    map[string]opCounts
 	temporary []string
 }
 
@@ -337,6 +339,19 @@ func (l *liveTask) apply(task *models.SyncTask, req *UpdateTaskRequest, targets 
 			return err
 		}
 		g.temporary = nil
+		l.run.svc.metrics.AddOps(g.counts)
+		for src, r := range g.sink.mapper.routes {
+			sd, st, _ := strings.Cut(src, ".")
+			n := g.counts[TableKey(r.db, r.table)]
+			b := l.run.svc.metrics.analytics()
+			count := BICount{Inserts: n.Insert, Payload: n.Bytes}
+			b.record(BIDim{task.ID, task.SourceID, g.sink.id, sd, st, r.db, r.table, "full"}, count)
+			if b != nil {
+				b.mu.Lock()
+				b.meter(biPair{task.ID, g.sink.id}).add(count)
+				b.mu.Unlock()
+			}
+		}
 	}
 	data, err := json.Marshal(cfg)
 	if err != nil {
@@ -420,6 +435,9 @@ func (l *liveTask) prepare(g *stagedGroup, target TargetInfo, m *ConsumerMapper,
 	if err = ensureCheckpoint(ctx, db, name, t.table); err != nil {
 		return err
 	}
+	if err = l.run.svc.metrics.analytics().prepare(ctx, db, target.ID, name); err != nil {
+		return err
+	}
 	var engine string
 	if err = db.QueryRowContext(ctx, "SELECT ENGINE FROM information_schema.tables WHERE TABLE_SCHEMA=? AND TABLE_NAME=?", name, checkpointTable).Scan(&engine); err != nil || engine != "InnoDB" {
 		return fmt.Errorf("断点表必须为 InnoDB")
@@ -451,8 +469,9 @@ func (l *liveTask) prepare(g *stagedGroup, target TargetInfo, m *ConsumerMapper,
 	progress.InitProgress(id, nil)
 	progress.InitTargetProgress(id, target.ID, target.Name, t.group().Tables)
 	copier := NewSyncEngine(progress, l.run.svc.eventBus)
-	copier.SetMetrics(l.run.svc.metrics)
+	g.counts = make(map[string]opCounts)
 	copier.staging = j
+	copier.SetMetrics(l.run.svc.metrics)
 	for _, d := range delta {
 		table := d.Tables[0]
 		if err = writer.CreateDatabase(ctx, d.TargetDB); err != nil {
@@ -485,6 +504,7 @@ func (l *liveTask) prepare(g *stagedGroup, target TargetInfo, m *ConsumerMapper,
 		if result.Error != nil {
 			return result.Error
 		}
+		g.counts[TableKey(d.TargetDB, table.TargetTable)] = opCounts{Insert: result.SyncedRows, Bytes: result.Payload}
 		j.complete()
 	}
 	tx, err := db.BeginTx(ctx, nil)

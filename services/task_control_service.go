@@ -174,6 +174,11 @@ func (s *TaskControlService) start(taskID string, recovery bool) error {
 				return
 			} else if runErr != nil {
 				status, step = "failed", ""
+				if s.incrSync != nil {
+					if b := s.incrSync.metrics.analytics(); b != nil {
+						b.failure(BIDim{TaskID: taskID, SourceID: task.SourceID, TargetID: task.TargetID, Phase: task.CurrentStep}, false)
+					}
+				}
 				s.syncStarter.publishLog(taskID, "error", runErr.Error())
 			}
 			if err := s.state(taskID, status, step, false); err != nil {

@@ -13,9 +13,28 @@ import (
 
 func registerSystem(v1 *gin.RouterGroup, a *app.AppContainer) {
 	started := time.Now()
+	vm := services.NewVMMonitor(a.BI)
+	process := new(services.ProcessSampler)
+	v1.GET("/system/pipeline", func(c *gin.Context) {
+		now := time.Now()
+		c.Header("Cache-Control", "no-store")
+		common.Success(c, gin.H{"sample": now, "process": process.Sample(), "groups": a.IncrSync.Pipelines(now, true)})
+	})
+	v1.GET("/system/vm/history", func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 4*time.Second)
+		defer cancel()
+		rows, err := vm.History(ctx, c.DefaultQuery("range", "1h"))
+		if err != nil {
+			common.BadRequest(c, err.Error())
+			return
+		}
+		common.Success(c, rows)
+	})
 	v1.GET("/system/middleware", func(c *gin.Context) {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 4*time.Second)
 		defer cancel()
+		vmInfo := make(chan services.VMStatus, 1)
+		go func() { vmInfo <- vm.Status(ctx) }()
 		dbInfo := gin.H{"status": "unhealthy"}
 		sources := []gin.H{}
 		tasks := map[string]string{}
@@ -53,7 +72,7 @@ func registerSystem(v1 *gin.RouterGroup, a *app.AppContainer) {
 		var mem runtime.MemStats
 		runtime.ReadMemStats(&mem)
 		c.Header("Cache-Control", "no-store")
-		common.Success(c, gin.H{"sample": time.Now(), "uptime": int64(time.Since(started).Seconds()), "heap": mem.HeapAlloc, "goroutines": runtime.NumGoroutine(), "running": len(a.ExecMgr.GetRunningTasks()), "failed": failed, "mysql": dbInfo, "logs": a.SystemLogs.Stats(ctx), "kafka": a.Kafka.Status(), "sources": sources, "groups": a.IncrSync.GroupStats(), "tasks": tasks})
+		common.Success(c, gin.H{"sample": time.Now(), "uptime": int64(time.Since(started).Seconds()), "heap": mem.HeapAlloc, "goroutines": runtime.NumGoroutine(), "running": len(a.ExecMgr.GetRunningTasks()), "failed": failed, "mysql": dbInfo, "vm": <-vmInfo, "logs": a.SystemLogs.Stats(ctx), "kafka": a.Kafka.Status(), "sources": sources, "groups": a.IncrSync.GroupStats(), "tasks": tasks})
 	})
 	v1.GET("/system/kafka", func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")

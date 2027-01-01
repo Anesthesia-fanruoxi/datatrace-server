@@ -49,6 +49,7 @@ func (l *BinlogListener) OnDDL(_ *replication.EventHeader, _ mysql.Position, e *
 		return fmt.Errorf("DDL 无对应目标")
 	}
 	l.ddl = true
+	l.ddlTable = TableKey(r.db, r.table)
 	dest := qualified(r.db, r.table)
 	if _, ok := stmt.(*ast.TruncateTableStmt); ok {
 		// DELETE keeps the reset and checkpoint inside one transaction.

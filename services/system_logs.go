@@ -32,6 +32,8 @@ type SystemLog struct {
 	Level    string `json:"level"`
 }
 type SystemLogs struct {
+	archive                     atomic.Pointer[BI]
+	archiveFailures             atomic.Uint64
 	sources                     sync.Map
 	done                        chan struct{}
 	retries, failures, inflight atomic.Uint64
@@ -205,8 +207,16 @@ func (s *SystemLogs) batch(ctx context.Context) bool {
 	n := min(len(s.queue), 256)
 	s.inflight.Store(uint64(n))
 	defer s.inflight.Store(0)
+	var errors []biError
 	for i := 0; i < n; i++ {
-		_ = enc.Encode(<-s.queue)
+		r := <-s.queue
+		_ = enc.Encode(r)
+		if r.Level == "error" {
+			errors = append(errors, biError{Stamp: r.Timestamp().UnixMilli(), SystemLog: r})
+		}
+	}
+	if b := s.archive.Load(); b != nil && len(errors) > 0 {
+		b.archiveErrors(ctx, errors)
 	}
 	for i := 0; i < 4; i++ {
 		if i > 0 {

@@ -83,6 +83,12 @@ func (s *FullSyncStarter) runFull(ctx context.Context, taskID, sourceDSN string,
 	workers = min(workers, 32)
 
 	tableExistsStrategy := config.SyncConfig.TableExistsStrategy
+	if config.SyncConfig.DirectDrop {
+		if tableExistsStrategy != "drop" || config.SyncConfig.ErrorStrategy == "skip" || config.SyncConfig.SyncStructureOnly {
+			return fmt.Errorf("直接重建需要 drop、遇错停止且同步数据")
+		}
+		s.publishLog(taskID, "sync_start", "直接删除映射目标表并重建，分批提交至正式表，失败后已提交数据可见")
+	}
 	if tableExistsStrategy == "" {
 		tableExistsStrategy = "truncate"
 	}
@@ -193,7 +199,7 @@ func (s *FullSyncStarter) runFull(ctx context.Context, taskID, sourceDSN string,
 	if config.SyncConfig.SyncStructureOnly || tableExistsStrategy == "structure_only" {
 		config.SyncConfig.TableExistsStrategy = "structure_only"
 		for _, t := range targets {
-			if err := s.initTargetStructure(ctx, taskID, t, &config, sourceDSN); err != nil {
+			if err := s.initTargetStructure(ctx, taskID, t, &config, sourceDSN, nil); err != nil {
 				s.progressMgr.FailTarget(taskID, t.ID)
 				s.publishStep(taskID, "create_structure", "failed")
 				return err
@@ -218,6 +224,9 @@ func (s *FullSyncStarter) runFull(ctx context.Context, taskID, sourceDSN string,
 			return err
 		}
 		defer snap.close()
+	}
+	if snap.note != "" {
+		s.publishLog(taskID, "sync_start", snap.note)
 	}
 	s.publishLog(taskID, "sync_start", fmt.Sprintf("一致性快照连接数 %d", len(snap.all)))
 	// Step 2: 外键拓扑排序（按源库分组查外键，合并后使用 sourceDB.sourceTable 复合 key）
@@ -244,8 +253,13 @@ func (s *FullSyncStarter) runFull(ctx context.Context, taskID, sourceDSN string,
 	if len(topo.Cycles) > 0 {
 		return fmt.Errorf("存在循环外键，未修改目标: %v", topo.Cycles)
 	}
+	stages := map[string]fullStages{}
 	for _, t := range targets {
-		if err := s.initTargetStructure(ctx, taskID, t, &config, sourceDSN); err != nil {
+		if config.SyncConfig.TableExistsStrategy == "drop" && !config.SyncConfig.DirectDrop && config.SyncConfig.ErrorStrategy != "skip" {
+			stages[t.ID] = fullStages{}
+			defer stages[t.ID].cleanup(t.DSN)
+		}
+		if err := s.initTargetStructure(ctx, taskID, t, &config, sourceDSN, stages[t.ID]); err != nil {
 			s.progressMgr.FailTarget(taskID, t.ID)
 			s.publishStep(taskID, "create_structure", "failed")
 			return fmt.Errorf("初始化目标 %s: %w", t.Name, err)
@@ -270,7 +284,7 @@ func (s *FullSyncStarter) runFull(ctx context.Context, taskID, sourceDSN string,
 				}
 			}()
 
-			if err := s.syncOneTarget(ctx, taskID, t, sourceDSN, &config, topo, snap); err != nil {
+			if err := s.syncOneTarget(ctx, taskID, t, sourceDSN, &config, topo, snap, stages[t.ID]); err != nil {
 				common.LogError("【全量同步】❌ 目标 %s 同步失败: %v", t.Name, err)
 				s.progressMgr.FailTarget(taskID, t.ID)
 				errCh <- err
@@ -307,7 +321,7 @@ func (s *FullSyncStarter) runFull(ctx context.Context, taskID, sourceDSN string,
 }
 
 // syncOneTarget 同步到单个目标（使用每目标独立映射）
-func (s *FullSyncStarter) syncOneTarget(ctx context.Context, taskID string, target TargetInfo, sourceDSN string, config *TaskConfig, topo *TopologyResult, snap *readSnapshot) error {
+func (s *FullSyncStarter) syncOneTarget(ctx context.Context, taskID string, target TargetInfo, sourceDSN string, config *TaskConfig, topo *TopologyResult, snap *readSnapshot, stages fullStages) error {
 	// 获取此目标的独立库表映射
 	mappings := config.GetEffectiveMappings(target.ID)
 
@@ -326,6 +340,25 @@ func (s *FullSyncStarter) syncOneTarget(ctx context.Context, taskID string, targ
 	reader := NewMySQLReader(sourceDB2)
 	reader.snapshot = snap
 	writer := NewMySQLWriter(targetDB)
+	writer.stages = stages
+	writer.directDrop = config.SyncConfig.DirectDrop
+	if writer.directDrop && config.SyncConfig.LoadData {
+		if err := targetDB.QueryRowContext(ctx, "SELECT @@local_infile").Scan(&writer.loadData); err != nil {
+			return err
+		}
+		if !writer.loadData {
+			s.publishLog(taskID, "sync_data", "目标未开启 local_infile，使用预编译 INSERT")
+		}
+	}
+	if b := s.engine.metrics.analytics(); b != nil && len(mappings) > 0 {
+		writer.biDatabase = mappings[0].TargetDB
+		if err := b.db.WithContext(ctx).Table("sync_tasks").Where("id=?", taskID).Pluck("source_id", &writer.biSourceID).Error; err != nil {
+			return err
+		}
+		if err := b.prepare(ctx, targetDB, target.ID, writer.biDatabase); err != nil {
+			return err
+		}
+	}
 	writer.skip = config.SyncConfig.ErrorStrategy == "skip"
 	writer.appendMode = config.SyncConfig.TableExistsStrategy == "append"
 
@@ -438,7 +471,7 @@ func (s *FullSyncStarter) syncOneTarget(ctx context.Context, taskID string, targ
 }
 
 // initTargetStructure 仅初始化目标库结构
-func (s *FullSyncStarter) initTargetStructure(ctx context.Context, taskID string, target TargetInfo, config *TaskConfig, sourceDSN string) error {
+func (s *FullSyncStarter) initTargetStructure(ctx context.Context, taskID string, target TargetInfo, config *TaskConfig, sourceDSN string, stages fullStages) error {
 	targetDBConn, err := sql.Open("mysql", target.DSN)
 	if err != nil {
 		common.LogError("[FullSync] 连接目标 %s 失败: %v", target.Name, err)
@@ -454,6 +487,7 @@ func (s *FullSyncStarter) initTargetStructure(ctx context.Context, taskID string
 	defer sourceDB2.Close()
 	reader := NewMySQLReader(sourceDB2)
 	writer := NewMySQLWriter(targetDBConn)
+	writer.stages = stages
 	initializer := NewSyncInitializer(reader, writer)
 	initializer.SetPublishFn(s.publishLog)
 	mappings := config.GetEffectiveMappings(target.ID)

@@ -14,6 +14,7 @@ import (
 )
 
 type replicaTarget struct {
+	pipe                      *pipelineMeter
 	job                       *liveJob
 	checkpointID, database    string
 	db                        *sql.DB
@@ -24,6 +25,7 @@ type replicaTarget struct {
 	run                       *syncRun
 }
 type syncRun struct {
+	sourceID string
 	groups   map[string]GroupStats
 	dirty    bool
 	position mysql.Position
@@ -56,11 +58,11 @@ func (s *replicaTarget) report(ctx context.Context, p mysql.Position, rows, byte
 	if skipped == nil {
 		st.EventsApplied += rows
 		st.BytesApplied += bytes
-		if run.svc.metrics != nil && rows > 0 {
-			run.svc.metrics.AddRows(rows)
-		}
 	} else {
 		st.EventsFailed += rows
+		if b := run.svc.metrics.analytics(); b != nil {
+			b.alert(s.task, "skipped", float64(rows), "跳过行数")
+		}
 		st.BytesFailed += bytes
 		run.svc.log(s.task, "error", fmt.Sprintf("目标 %s 已按配置跳过整个事务 (%d 行) %s: %v", s.id, rows, p, skipped))
 	}
@@ -123,6 +125,11 @@ func (s *replicaTarget) listen(ctx context.Context) error {
 	s.run.groups[s.checkpointID] = gstats
 	s.run.mu.Unlock()
 	l := &BinlogListener{ctx: ctx, sink: s, last: time.Now()}
+	defer func() {
+		if !l.applyStart.IsZero() {
+			s.pipe.end(apply, l.applyStart, 0, 0, errors.New("事务未提交"))
+		}
+	}()
 	c.SetEventHandler(l)
 	defer l.rollback()
 	done := make(chan struct{})
@@ -143,15 +150,20 @@ func (s *replicaTarget) listen(ctx context.Context) error {
 	}
 	return c.RunFrom(p)
 }
+
 // consume 选择增量消息通道：Kafka 可用时自动走 Kafka，否则降级为直连 Binlog。
 func (s *replicaTarget) consume(ctx context.Context) error {
-	if ks := s.run.svc.kafka; ks != nil {
-		if ks.Available() {
-			return s.consumeKafka(ctx)
-		}
-		if ks.Configured() {
-			s.run.svc.log(s.task, "warn", fmt.Sprintf("目标 %s: Kafka 不可用，降级为直连 Binlog 模式", s.id))
-		}
+	ks := s.run.svc.kafka
+	if ks.Available() {
+		s.pipe.mode = "kafka"
+	}
+	s.run.svc.pipelines.Store(s.pipe, s)
+	defer s.run.svc.pipelines.Delete(s.pipe)
+	if s.pipe.mode == "kafka" {
+		return s.consumeKafka(ctx)
+	}
+	if ks.Configured() {
+		s.run.svc.log(s.task, "warn", fmt.Sprintf("目标 %s: Kafka 不可用，降级为直连 Binlog 模式", s.id))
 	}
 	return s.consumeDirect(ctx)
 }
@@ -177,6 +189,7 @@ func (s *replicaTarget) consumeDirect(ctx context.Context) error {
 		group.Retry = attempt + 1
 		s.run.groups[s.checkpointID] = group
 		s.run.mu.Unlock()
+		s.retryBI()
 		s.run.svc.log(s.task, "error", fmt.Sprintf("目标 %s 从已提交事务重试 (第 %d 次): %v", s.id, attempt+1, err))
 		select {
 		case <-ctx.Done():
