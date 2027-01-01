@@ -3,13 +3,11 @@ from runner import case
 from ctx import Ctx
 
 
-@case("DS-01", "P0", "创建数据源：连接可用，密码不以明文返回")
+@case("DS-01", "P0", "创建数据源：连接可用，响应与查询均脱敏密码")
 def ds_01(c: Ctx):
     ds = c.create_ds("ds01")
     c.check(ds.get("id"), "创建响应缺少 id", ds)
-    c.check(ds.get("password") != c.s.mysql_password, "创建响应不应返回明文密码", ds)
-    if ds.get("password") != "******":
-        c.info(f"观察：创建响应 password 字段不是 ******（是密文）: {str(ds.get('password'))[:24]}…")
+    c.check(ds.get("password") == "******", "创建响应应脱敏密码为 ******", ds)
     got = c.api.get(f"/datasources/{ds['id']}")
     c.check(got.get("password") == "******", "详情接口应脱敏密码", got)
     listed = c.api.get("/datasources") or []

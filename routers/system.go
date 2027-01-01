@@ -6,6 +6,7 @@ import (
 	"datatrace/common"
 	"datatrace/models"
 	"datatrace/services"
+	"errors"
 	"github.com/gin-gonic/gin"
 	"runtime"
 	"time"
@@ -87,6 +88,10 @@ func registerSystem(v1 *gin.RouterGroup, a *app.AppContainer) {
 		}
 		list, err := a.SystemLogs.Search(c.Request.Context(), filter)
 		if err != nil {
+			if errors.Is(err, services.ErrInvalidLogFilter) {
+				common.BadRequest(c, err.Error())
+				return
+			}
 			common.InternalServerError(c, "暂时无法读取集中日志")
 			return
 		}

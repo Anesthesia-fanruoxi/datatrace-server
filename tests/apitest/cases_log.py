@@ -70,7 +70,13 @@ def log_04(c: Ctx):
     miss = c.system_logs(task_id=tid, q="不存在的关键字-xyz-000", limit=20)
     c.check(miss == [], "无匹配关键字应返回空结果", miss)
 
-    # 非法时间范围（from >= to）应被拒绝
+    # 非法时间范围（from >= to）应返回 400 参数错误
     st, body = c.api.get("/system/logs", params={"from": 2000, "to": 1000}, allow_error=True)
-    c.check(st != 200 or body.get("code") not in (200, None), "from>=to 应被拒绝", {"status": st, "body": body})
-    c.note("invalid_range", {"status": st, "message": body.get("message")})
+    c.check(st == 400 or body.get("code") == 400, "from>=to 应返回 400", {"status": st, "body": body})
+    msg = body.get("message") or ""
+    c.check("参数" in msg or "范围" in msg, "400 错误信息应说明是日志查询参数问题", body)
+    c.note("invalid_range", {"status": st, "message": msg})
+    # 超出 31 天的时间窗同样拒绝
+    now_ms = int(__import__("time").time() * 1000)
+    st2, body2 = c.api.get("/system/logs", params={"from": now_ms - 40 * 86400000, "to": now_ms}, allow_error=True)
+    c.check(st2 == 400 or body2.get("code") == 400, "超过 31 天应返回 400", {"status": st2, "body": body2})

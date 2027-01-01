@@ -98,6 +98,8 @@ func (s *DataSourceService) Create(req *CreateDataSourceRequest) (*models.DataSo
 	if err := s.db.Create(ds).Error; err != nil {
 		return nil, fmt.Errorf("创建数据源失败: %w", err)
 	}
+	// 响应中统一脱敏，密文只保存在数据库
+	ds.Password = "******"
 	return ds, nil
 }
 

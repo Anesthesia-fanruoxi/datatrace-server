@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,9 @@ import (
 	"strconv"
 	"time"
 )
+
+// ErrInvalidLogFilter 表示日志查询条件不合法；HTTP 层应返回 400。
+var ErrInvalidLogFilter = errors.New("日志查询参数无效")
 
 type LogFilter struct {
 	Task     string `form:"task_id"`
@@ -40,13 +44,22 @@ func (s *SystemLogs) Search(ctx context.Context, f LogFilter) ([]SystemLog, erro
 	if f.From == 0 {
 		f.From = f.To - 86400000
 	}
-	if f.From < 0 || f.To <= f.From || f.To-f.From > 31*86400000 || len(f.Query) > 256 {
-		return nil, fmt.Errorf("查询范围无效")
+	if f.From < 0 {
+		return nil, fmt.Errorf("%w: from 不能为负数", ErrInvalidLogFilter)
+	}
+	if f.To <= f.From {
+		return nil, fmt.Errorf("%w: to 必须大于 from", ErrInvalidLogFilter)
+	}
+	if f.To-f.From > 31*86400000 {
+		return nil, fmt.Errorf("%w: 时间范围不能超过 31 天", ErrInvalidLogFilter)
+	}
+	if len(f.Query) > 256 {
+		return nil, fmt.Errorf("%w: 关键字不能超过 256 字符", ErrInvalidLogFilter)
 	}
 	q := "{service=\"datatrace\"}"
 	for field, value := range map[string]string{"task_id": f.Task, "source_id": f.Source, "target_id": f.Target, "level": f.Level, "kind": f.Kind, "database": f.Database, "table_name": f.Table} {
 		if len(value) > 256 {
-			return nil, fmt.Errorf("筛选条件过长")
+			return nil, fmt.Errorf("%w: 筛选条件过长", ErrInvalidLogFilter)
 		}
 		if value != "" {
 			q += " " + field + ":=" + strconv.Quote(value)
