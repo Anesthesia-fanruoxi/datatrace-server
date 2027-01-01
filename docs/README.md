@@ -8,6 +8,7 @@
 - [增量运行说明](incremental-operations.md) — 断点、变更、补数和容量
 - [接口清单](../README.md) · [问题排查](问题排查指南.md) · [技术规范](architecture/技术规范.md)
 - [测试用例](测试用例.md) — 按设计文档整理的测试场景、P0 冒烟清单与自动化回归基线
+- [测试自动化方案](测试自动化方案.md) — 接口驱动 + vlogs/VM/指标观测断言，Python 套件在 `tests/apitest/`
 
 ## 设计方案
 
